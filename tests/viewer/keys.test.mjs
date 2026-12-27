@@ -86,7 +86,9 @@ function makeKeyboardHarness(overrides = {}) {
   const src = [
     extractConst('MAX_KEY_BATCH'),
     extractConst('MAX_KEY_QUEUE'),
+    extractConst('MAX_KEY_REPEAT_BACKLOG'),
     extractConst('K'),
+    extractFn('isMacPlatform'),
     extractConst('BARE_MODIFIER_CODES'),
     extractConst('BARE_MODIFIER_KEYS'),
     extractConst('PRIMARY_MOD_ALLOWED'),
@@ -99,21 +101,25 @@ function makeKeyboardHarness(overrides = {}) {
     extractFn('renderKeyCapture'),
     extractFn('setKeyCapture'),
     extractFn('enqueueKeyChord'),
+    extractFn('enqueuePasteText'),
     extractFn('keyPump'),
     extractFn('onStageKeyDown'),
+    extractFn('onStagePaste'),
     extractFn('cancelGestures'),
     extractFn('applyInfo'),
     extractFn('touchPump'),
     `({
-      K, MAX_KEY_BATCH, MAX_KEY_QUEUE, HID_KEY_CODES,
-      isInteractiveElement, canActivateKeyCapture, canCaptureKeys,
+      K, MAX_KEY_BATCH, MAX_KEY_QUEUE, MAX_KEY_REPEAT_BACKLOG, HID_KEY_CODES,
+      isMacPlatform, isInteractiveElement, canActivateKeyCapture, canCaptureKeys,
       mapKeyEvent, clearKeyQueue, renderKeyCapture, setKeyCapture,
-      enqueueKeyChord, keyPump, onStageKeyDown, cancelGestures, applyInfo, touchPump
+      enqueueKeyChord, enqueuePasteText, keyPump, onStageKeyDown, onStagePaste,
+      cancelGestures, applyInfo, touchPump
     })`,
   ].join('\n');
 
   const context = {
     S, T, W: { on: false, pend: { x: 0, y: 0 }, idle: 0, raf: 0 }, V: {},
+    navigator: { platform: overrides.platform ?? 'Linux x86_64' },
     down: null, appNames: {}, feedId: 'feed-1', feedEpoch: 1, hoverDot: null,
     stage, frame, document: doc, marks: { replaceChildren() {} },
     $: sel => ({ '#kbd-status': kbdBtn, '#kbd-status-text': kbdTxt, '#readonly-note': { textContent: '' } })[sel] || null,
@@ -141,6 +147,8 @@ function makeKeyboardHarness(overrides = {}) {
 
   const fns = runInNewContext(src, context);
   function keyEvent(props = {}) {
+    const modStates = new Set(props.modifierStates || []);
+    const { modifierStates: _ignored, ...rest } = props;
     return {
       key: '',
       code: '',
@@ -149,12 +157,23 @@ function makeKeyboardHarness(overrides = {}) {
       shiftKey: false,
       altKey: false,
       metaKey: false,
+      repeat: false,
       isComposing: false,
       target: stage,
       prevented: false,
       stopped: false,
+      getModifierState(name) { return modStates.has(name); },
       preventDefault() { this.prevented = true; },
       stopPropagation() { this.stopped = true; },
+      ...rest,
+    };
+  }
+  function pasteEvent(text, props = {}) {
+    return {
+      target: stage,
+      prevented: false,
+      clipboardData: { getData(type) { return type === 'text/plain' ? text : ''; } },
+      preventDefault() { this.prevented = true; },
       ...props,
     };
   }
@@ -162,8 +181,9 @@ function makeKeyboardHarness(overrides = {}) {
   return {
     ...fns,
     S, T, stage, body, frame, kbdBtn, kbdTxt, doc, readonlyAttr, dialogOpen,
-    calls, shown, keyEvent, context,
+    calls, shown, keyEvent, pasteEvent, context,
     setGuarded(v) { isGuarded = v; },
+    setPlatform(platform) { context.navigator.platform = platform; },
     advanceNow(ms) { nowMs += ms; },
     stats() { return { quietCount, refreshCount, loadInfoCount, feedRenders }; },
   };
@@ -331,7 +351,8 @@ test('IME composition and bare modifiers never emit raw HID keys', async () => {
     { key: 'a', code: 'KeyA', isComposing: true },
     { key: 'Process', code: 'KeyA', keyCode: 229 },
     { key: 'Process', code: 'KeyB' },
-    { key: 'Dead', code: 'Backquote' },
+    { key: '', code: 'KeyC', keyCode: 229 },
+    { key: 'Dead', code: 'Quote', isComposing: true },
   ]) {
     const ev = h.keyEvent(imeProps);
     h.onStageKeyDown(ev);
@@ -365,8 +386,8 @@ test('IME composition and bare modifiers never emit raw HID keys', async () => {
   assert.equal(h.calls.length, 0);
 });
 
-test('browser/system shortcuts pass through while allowed iOS chords map to USB HID usages', async () => {
-  const h = makeKeyboardHarness();
+test('browser/system shortcuts pass through while allowed iOS chords map to USB HID usages across Mac and PC layouts', async () => {
+  const h = makeKeyboardHarness({ platform: 'MacIntel' });
   h.stage.focus();
   h.setKeyCapture(true);
 
@@ -385,6 +406,7 @@ test('browser/system shortcuts pass through while allowed iOS chords map to USB 
     { code: 'Tab', altKey: true },
     { code: 'KeyN', metaKey: true },
     { code: 'KeyQ', metaKey: true },
+    { code: 'KeyQ', ctrlKey: true },
     { code: 'KeyH', metaKey: true },
     { code: 'KeyP', ctrlKey: true },
     { code: 'KeyS', metaKey: true },
@@ -409,32 +431,169 @@ test('browser/system shortcuts pass through while allowed iOS chords map to USB 
   }
   assert.equal(h.calls.length, 0);
 
-  const expected = [
-    [{ code: 'KeyA' }, { key: 0x04 }],
-    [{ code: 'KeyZ', shiftKey: true }, { key: 0x1D, modifiers: [0xE1] }],
-    [{ code: 'Digit1' }, { key: 0x1E }],
-    [{ code: 'Digit0' }, { key: 0x27 }],
-    [{ code: 'Enter' }, { key: 0x28 }],
-    [{ code: 'Backspace' }, { key: 0x2A }],
-    [{ code: 'Tab' }, { key: 0x2B }],
-    [{ code: 'Space' }, { key: 0x2C }],
-    [{ code: 'ArrowLeft' }, { key: 0x50 }],
-    [{ code: 'ArrowRight', altKey: true }, { key: 0x4F, modifiers: [0xE2] }],
-    [{ code: 'Delete' }, { key: 0x4C }],
-    [{ code: 'NumpadEnter' }, { key: 0x58 }],
+  // macOS: Cmd -> 0xE3, Ctrl -> 0xE0; Cmd+V triggers computer-clipboard paste; Cmd+Shift+V & Ctrl+V pass as chords.
+  assert.equal(h.mapKeyEvent(h.keyEvent({ code: 'KeyV', metaKey: true })).kind, 'paste');
+  const macExpected = [
+    [{ code: 'KeyA', key: 'a' }, { key: 0x04 }],
+    [{ code: 'KeyZ', key: 'Z', shiftKey: true }, { key: 0x1D, modifiers: [0xE1] }],
+    [{ code: 'Digit1', key: '1' }, { key: 0x1E }],
+    [{ code: 'Digit0', key: '0' }, { key: 0x27 }],
+    [{ code: 'Enter', key: 'Enter' }, { key: 0x28 }],
+    [{ code: 'Backspace', key: 'Backspace' }, { key: 0x2A }],
+    [{ code: 'Tab', key: 'Tab' }, { key: 0x2B }],
+    [{ code: 'Space', key: ' ' }, { key: 0x2C }],
+    [{ code: 'ArrowLeft', key: 'ArrowLeft' }, { key: 0x50 }],
+    [{ code: 'ArrowRight', key: 'ArrowRight', altKey: true }, { key: 0x4F, modifiers: [0xE2] }],
+    [{ code: 'Delete', key: 'Delete' }, { key: 0x4C }],
+    [{ code: 'NumpadEnter', key: 'Enter' }, { key: 0x58 }],
     [{ code: 'KeyA', metaKey: true }, { key: 0x04, modifiers: [0xE3] }],
     [{ code: 'KeyC', metaKey: true }, { key: 0x06, modifiers: [0xE3] }],
-    [{ code: 'KeyV', metaKey: true }, { key: 0x19, modifiers: [0xE3] }],
+    [{ code: 'KeyV', metaKey: true, shiftKey: true }, { key: 0x19, modifiers: [0xE1, 0xE3] }],
+    [{ code: 'KeyV', ctrlKey: true }, { key: 0x19, modifiers: [0xE0] }],
     [{ code: 'KeyX', metaKey: true }, { key: 0x1B, modifiers: [0xE3] }],
     [{ code: 'KeyZ', metaKey: true, shiftKey: true }, { key: 0x1D, modifiers: [0xE1, 0xE3] }],
     [{ code: 'KeyA', ctrlKey: true }, { key: 0x04, modifiers: [0xE0] }],
     [{ code: 'Backspace', altKey: true }, { key: 0x2A, modifiers: [0xE2] }],
+    [{ code: 'KeyE', key: 'Dead', altKey: true }, { key: 0x08, modifiers: [0xE2] }],
   ];
-  for (const [props, chord] of expected) {
+  for (const [props, chord] of macExpected) {
     const mapped = h.mapKeyEvent(h.keyEvent(props));
     assert.equal(mapped.kind, 'chord', JSON.stringify(props));
     assert.deepEqual(plain(mapped.chord), chord, JSON.stringify(props));
   }
+
+  // Off Mac (Windows / Linux): Ctrl -> Command (0xE3), Ctrl+V -> paste, AltGr -> Right Option (0xE6),
+  // dead keys pass through for iOS composition, ISO Backquote/IntlBackslash swap, CapsLock & Numpad-off navigation.
+  h.setPlatform('Win32');
+  assert.equal(h.mapKeyEvent(h.keyEvent({ code: 'KeyV', ctrlKey: true })).kind, 'paste');
+  const pcExpected = [
+    [{ code: 'KeyC', key: 'c', ctrlKey: true }, { key: 0x06, modifiers: [0xE3] }],
+    [{ code: 'KeyA', key: 'a', ctrlKey: true }, { key: 0x04, modifiers: [0xE3] }],
+    [{ code: 'KeyZ', key: 'Z', ctrlKey: true, shiftKey: true }, { key: 0x1D, modifiers: [0xE1, 0xE3] }],
+    // Holding both Ctrl and Meta off Mac deduplicates 0xE3 so KeyChord::is_valid stays true.
+    [{ code: 'KeyA', key: 'a', ctrlKey: true, metaKey: true }, { key: 0x04, modifiers: [0xE3] }],
+    // AltGr (Windows sends ctrlKey + altKey + AltGraph) becomes Right Option (0xE6) alone, even on KeyQ (German @).
+    [{ code: 'Digit2', key: '@', ctrlKey: true, altKey: true, modifierStates: ['AltGraph'] }, { key: 0x1F, modifiers: [0xE6] }],
+    [{ code: 'KeyQ', key: '@', ctrlKey: true, altKey: true, modifierStates: ['AltGraph'] }, { key: 0x14, modifiers: [0xE6] }],
+    [{ code: 'KeyV', key: 'v', ctrlKey: true, altKey: true, modifierStates: ['AltGraph'] }, { key: 0x19, modifiers: [0xE6] }],
+    // Hardware dead keys (including Windows Chrome keyCode=229 with key='Dead') pass by physical code.
+    [{ code: 'Semicolon', key: 'ñ' }, { key: 0x33 }],
+    [{ code: 'Quote', key: 'Dead', keyCode: 229 }, { key: 0x34 }],
+    // ISO swap left of 1 (º, ^) vs left of Z (<), leaving US Backquote (` / ~) untouched.
+    [{ code: 'Backquote', key: '\u00ba' }, { key: 0x64 }],
+    [{ code: 'IntlBackslash', key: '<' }, { key: 0x35 }],
+    [{ code: 'Backquote', key: '`' }, { key: 0x35 }],
+    [{ code: 'Backquote', key: '~', shiftKey: true }, { key: 0x35, modifiers: [0xE1] }],
+    // Caps Lock shifts single letters only (and Shift+letter with Caps Lock on yields lowercase).
+    [{ code: 'KeyA', key: 'A', modifierStates: ['CapsLock'] }, { key: 0x04, modifiers: [0xE1] }],
+    [{ code: 'KeyA', key: 'a', shiftKey: true, modifierStates: ['CapsLock'] }, { key: 0x04 }],
+    [{ code: 'Digit1', key: '1', modifierStates: ['CapsLock'] }, { key: 0x1E }],
+    // Numpad with Num Lock on vs off (NumpadEnter stays 0x58).
+    [{ code: 'Numpad0', key: '0' }, { key: 0x62 }],
+    [{ code: 'Numpad4', key: 'ArrowLeft' }, { key: 0x50 }],
+    [{ code: 'NumpadDecimal', key: 'Delete' }, { key: 0x4C }],
+    [{ code: 'NumpadEnter', key: 'Enter' }, { key: 0x58 }],
+  ];
+  for (const [props, chord] of pcExpected) {
+    const mapped = h.mapKeyEvent(h.keyEvent(props));
+    assert.equal(mapped.kind, 'chord', JSON.stringify(props));
+    assert.deepEqual(plain(mapped.chord), chord, JSON.stringify(props));
+  }
+});
+
+test('computer clipboard paste drains in FIFO order with keys, respects safety gates, and throttles held repeats', async () => {
+  const resolvers = [];
+  const h = makeKeyboardHarness({
+    platform: 'Win32',
+    api: (path, body, device) => new Promise(resolve => {
+      h.calls.push({ path, body, device });
+      resolvers.push(resolve);
+    }),
+  });
+  h.stage.focus();
+  h.setKeyCapture(true);
+
+  // Ctrl+V off Mac lets browser fire `paste` (not prevented), while held Ctrl+V repeat IS prevented to avoid spam.
+  const pasteKey = h.keyEvent({ code: 'KeyV', key: 'v', ctrlKey: true });
+  h.onStageKeyDown(pasteKey);
+  assert.equal(pasteKey.prevented, false);
+  const pasteRepeat = h.keyEvent({ code: 'KeyV', key: 'v', ctrlKey: true, repeat: true });
+  h.onStageKeyDown(pasteRepeat);
+  assert.equal(pasteRepeat.prevented, true);
+
+  // Type 'a' -> in flight, queue 'b' -> paste '你好 €' -> 'Enter': drains strictly as [a], [b], /api/type, [Enter].
+  h.onStageKeyDown(h.keyEvent({ code: 'KeyA', key: 'a' }));
+  h.onStageKeyDown(h.keyEvent({ code: 'KeyB', key: 'b' }));
+  const pe = h.pasteEvent('你好 €');
+  h.onStagePaste(pe);
+  assert.equal(pe.prevented, true);
+  h.onStageKeyDown(h.keyEvent({ code: 'Enter', key: 'Enter' }));
+
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(plain(h.calls[0]), { path: '/api/keys', body: { keys: [{ key: 0x04 }] }, device: 'phone-A' });
+
+  resolvers.shift()({ ok: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(plain(h.calls[1]), { path: '/api/keys', body: { keys: [{ key: 0x05 }] }, device: 'phone-A' });
+
+  resolvers.shift()({ ok: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(plain(h.calls[2]), { path: '/api/type', body: { text: '你好 €', submit: false }, device: 'phone-A' });
+
+  resolvers.shift()({ ok: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 4);
+  assert.deepEqual(plain(h.calls[3]), { path: '/api/keys', body: { keys: [{ key: 0x28 }] }, device: 'phone-A' });
+
+  // While request 4 is in flight, verify repeat throttling caps backlog at MAX_KEY_REPEAT_BACKLOG (4) + 1.
+  for (let i = 0; i < 12; i++) {
+    const rep = h.keyEvent({ code: 'Backspace', key: 'Backspace', repeat: true });
+    h.onStageKeyDown(rep);
+    assert.equal(rep.prevented, true, 'throttled repeat still prevents browser default scroll/back');
+  }
+  assert.equal(h.K.q.length, h.MAX_KEY_REPEAT_BACKLOG + 1);
+  resolvers.shift()({ ok: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 5);
+  assert.equal(h.calls[4].body.keys.length, h.MAX_KEY_REPEAT_BACKLOG + 1);
+
+  // Failing /api/type drops subsequent queued keys from the same burst.
+  h.onStagePaste(h.pasteEvent('fail-paste'));
+  h.onStageKeyDown(h.keyEvent({ code: 'Enter', key: 'Enter' }));
+  resolvers.shift()({ ok: true }); // finish request 5
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 6);
+  assert.equal(h.calls[5].path, '/api/type');
+  resolvers.shift()({ ok: false, message: 'No keyboard on screen' });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(h.calls.length, 6, 'failed paste must drop trailing Enter');
+  assert.equal(h.K.q.length, 0);
+
+  // Empty clipboard, read-only, guarded AI task, or focus in a page input must NOT capture paste.
+  const emptyPaste = h.pasteEvent('');
+  h.onStagePaste(emptyPaste);
+  assert.equal(emptyPaste.prevented, false);
+
+  h.S.readOnly = true;
+  const roPaste = h.pasteEvent('secret');
+  h.onStagePaste(roPaste);
+  assert.equal(roPaste.prevented, false);
+  h.S.readOnly = false;
+
+  h.setGuarded(true);
+  const guardPaste = h.pasteEvent('blocked');
+  h.onStagePaste(guardPaste);
+  assert.equal(guardPaste.prevented, false);
+  h.setGuarded(false);
+
+  const inputEl = { tagName: 'INPUT' };
+  h.doc.activeElement = inputEl;
+  const inputPaste = h.pasteEvent('for-input', { target: inputEl });
+  h.onStagePaste(inputPaste);
+  assert.equal(inputPaste.prevented, false);
+  assert.equal(h.calls.length, 6);
 });
 
 test('Escape exits keyboard capture with stopPropagation without closing the layout drawer', () => {

@@ -3756,17 +3756,23 @@ async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_o
 async fn keys_action_validates_chords_requires_explicit_device_and_rejects_readonly() {
     use ictl_protocol::{KeyChord, MAX_KEYS};
 
-    // 1. `action("keys", ...)` validates 1..=MAX_KEYS chords and `KeyChord::is_valid()`.
+    // 1. `action("keys", ...)` validates 1..=MAX_KEYS chords and `KeyChord::is_valid()` (including Right Option 0xE6 for AltGr).
     assert_eq!(
         action(
             "keys",
-            &json!({"keys": [{"key": 0x04}, {"key": 0x06, "modifiers": [0xE3]}, {"key": 0x1D, "modifiers": [0xE1, 0xE3]}]})
+            &json!({"keys": [
+                {"key": 0x04},
+                {"key": 0x06, "modifiers": [0xE3]},
+                {"key": 0x1D, "modifiers": [0xE1, 0xE3]},
+                {"key": 0x1F, "modifiers": [0xE6]}
+            ]})
         ),
         Some(Request::Keys {
             keys: vec![
                 KeyChord { key: 0x04, modifiers: vec![] },
                 KeyChord { key: 0x06, modifiers: vec![0xE3] },
                 KeyChord { key: 0x1D, modifiers: vec![0xE1, 0xE3] },
+                KeyChord { key: 0x1F, modifiers: vec![0xE6] },
             ]
         })
     );

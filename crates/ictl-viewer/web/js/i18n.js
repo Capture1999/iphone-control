@@ -48,8 +48,8 @@ Object.assign(EN, {
   '设备实时画面：单击轻点，拖动或滚动滚轮滑动，按住长按，聚焦后可直通物理键盘': 'Live device screen: click to tap, drag or scroll to swipe, press and hold for long press, focus to type directly with a physical keyboard',
   '点画面直通物理键盘': 'Click screen for keyboard',
   '物理键盘直通中 · Esc 退出': 'Keyboard live · Esc to exit',
-  '点击画面或此按钮启用物理键盘直通（iOS 27+），Esc 退出；保留浏览器标签页快捷键（如 Ctrl/Cmd+R/T/W/L/Tab），常用编辑键（Ctrl/Cmd+A/C/X/V/Z 与方向/删改）直通手机，输入法组字请用上方文字输入框': 'Click the screen or this button to pass through physical keys (iOS 27+), Esc to exit; browser tab shortcuts (such as Ctrl/Cmd+R/T/W/L/Tab) stay with the browser while common editing chords (Ctrl/Cmd+A/C/X/V/Z, arrows, delete) go to the phone. Use the text box above for IME composition.',
-  '正在直通物理键盘到手机：按 Esc 或点击此处退出；保留浏览器标签页快捷键，输入法组字请用上方文字输入框': 'Physical keyboard is active for the phone: press Esc or click here to exit; browser tab shortcuts stay with the browser, and IME composition uses the text box above.',
+  '点击画面或此按钮启用物理键盘直通（iOS 27+），Esc 退出；保留浏览器标签页快捷键（如 Ctrl/Cmd+R/T/W/L/Tab），常用编辑键（非 Mac 上 Ctrl 映射为 Command）直通手机，Ctrl/Cmd+V 粘贴电脑剪贴板，中文输入法请用下方文字输入框': 'Click the screen or this button to pass through physical keys (iOS 27+), Esc to exit; browser tab shortcuts (such as Ctrl/Cmd+R/T/W/L/Tab) stay with the browser, common editing chords go to the phone (Ctrl maps to Command off a Mac), Ctrl/Cmd+V pastes your computer clipboard, and CJK IME uses the text box below.',
+  '正在直通物理键盘到手机：按 Esc 或点击此处退出；支持 Ctrl/Cmd+V 粘贴电脑剪贴板，保留浏览器标签页快捷键，中文输入法请用下方文字输入框': 'Physical keyboard is active for the phone: press Esc or click here to exit; Ctrl/Cmd+V pastes your computer clipboard, browser tab shortcuts stay with the browser, and CJK IME uses the text box below.',
   '输入法组字请使用下方文字输入框': 'Use the text box below for IME composition'
 });
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
