@@ -8,7 +8,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapResult, TapSensitive, TapTarget};
+pub(crate) use input::{PreparedHidOp, Stroke, TapResult, TapSensitive, TapTarget};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -231,18 +231,17 @@ impl Daemon {
         }
     }
 
-    /// Native gesture preflight: verifies the phone is unlocked and measures live interface rotation in a single
-    /// parallel round trip (`passcode_locked` + `interface_rotation`), or skips `passcode_locked` when the short
-    /// unlock TTL is warm. Falls back to full [`Self::ensure_unlocked`] (discarding the pre-unlock rotation) if
-    /// locked, recently locked, or unreadable.
-    pub(super) async fn prepare_native_gesture(&self, g: &mut Inner) -> crate::error::Result<Option<Rotation>> {
+    /// Fast-path native unlock + rotation check that never touches AX: returns `Some(rot)` when the device is
+    /// confirmed unlocked (either warm cache or live lockdown `passcode_locked() == Ok(false)`), or `None` when
+    /// unlocking via AX may be needed.
+    pub(crate) async fn try_prepare_native_gesture_unlocked(&self, g: &mut Inner) -> Option<Option<Rotation>> {
         let now = Instant::now();
         if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, now) {
             let rot = self.native_rotation(g).await;
             if let Some(r) = rot {
                 self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             }
-            return Ok(rot);
+            return Some(rot);
         }
         let settling_lock = g.dev.last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE);
         if !settling_lock && let Some(device) = g.conn.device().cloned() {
@@ -253,9 +252,20 @@ impl Daemon {
                 if let Some(r) = rot {
                     self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
                 }
-                return Ok(rot);
+                return Some(rot);
             }
             g.cache.unlocked_at = None;
+        }
+        None
+    }
+
+    /// Native gesture preflight: verifies the phone is unlocked and measures live interface rotation in a single
+    /// parallel round trip (`passcode_locked` + `interface_rotation`), or skips `passcode_locked` when the short
+    /// unlock TTL is warm. Falls back to full [`Self::ensure_unlocked`] (discarding the pre-unlock rotation) if
+    /// locked, recently locked, or unreadable.
+    pub(super) async fn prepare_native_gesture(&self, g: &mut Inner) -> crate::error::Result<Option<Rotation>> {
+        if let Some(rot) = self.try_prepare_native_gesture_unlocked(g).await {
+            return Ok(rot);
         }
         self.ensure_unlocked(g).await?;
         Ok(None)
@@ -366,8 +376,8 @@ impl Daemon {
         if changed {
             g.persisted.save_async(self.cfg.state_file()).await;
             self.update_display(g, None).await;
-            if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
-                hid.screen = size.portrait();
+            if let Some(t) = g.session.tunnel.as_ref() {
+                t.set_hid_screen(size);
             }
         }
         changed
@@ -380,7 +390,7 @@ impl Daemon {
             return false;
         };
         let want = tunnel.target_display().await.map_or(ictl_device::display::DEFAULT_HID_DISPLAY, |d| d.id);
-        let stale_hid = match tunnel.open_hid().map(|h| h.display_id()) {
+        let stale_hid = match tunnel.hid_display_id() {
             Some(open) if open != want => {
                 tracing::info!("The HID session is on display {open}, the phone now uses display {want}: reopening it");
                 true
@@ -411,18 +421,19 @@ impl Daemon {
         }
     }
 
-    /// HID 会话（WDA 不可用时的后备路线）。开不起来就丢掉隧道，下次重建
-    pub(crate) async fn hid<'a>(&self, g: &'a mut Inner) -> crate::error::Result<&'a mut HidSession> {
+    /// Opens (if needed) and returns a shared handle to the active HID session so `Lane::Hid` can release `Inner`
+    /// before awaiting slow touch/drag/key operations.
+    pub(crate) async fn hid_handle(&self, g: &mut Inner) -> crate::error::Result<Arc<tokio::sync::Mutex<HidSession>>> {
         let rate = video_bitrate(g);
-        self.hid_at(g, rate).await
+        self.hid_handle_at(g, rate).await
     }
 
-    /// [`Self::hid`], its screen video capped at `max_bitrate` if it has to be opened
-    pub(crate) async fn hid_at<'a>(
+    /// [`Self::hid_handle`], its screen video capped at `max_bitrate` if it has to be opened.
+    pub(crate) async fn hid_handle_at(
         &self,
-        g: &'a mut Inner,
+        g: &mut Inner,
         max_bitrate: u32,
-    ) -> crate::error::Result<&'a mut HidSession> {
+    ) -> crate::error::Result<Arc<tokio::sync::Mutex<HidSession>>> {
         // 低版本建隧道只会报 service not found：直接说清楚
         if !self.after_wda(g).has_hid() {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
@@ -451,20 +462,38 @@ impl Daemon {
             g.session.hid.marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
         }
         let tunnel = g.session.tunnel.as_mut().expect("刚建好");
-        if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
-            self.drop_tunnel(g).await;
-            return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
-        }
+        let handle = match Box::pin(tunnel.hid_handle(screen, max_bitrate)).await {
+            Ok(h) => h,
+            Err(e) => {
+                self.drop_tunnel(g).await;
+                return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
+            }
+        };
         // the gesture a lost session left with a finger down (a viewer drag during an unplug): finished where it was,
         // before anything else is sent, or the phone swallows the next one
         if !was_open && let Some(contact) = crate::core::take_lost_contact(g, &device.udid) {
-            let hid = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好");
-            match hid.finish_at(contact).await {
+            match handle.lock().await.finish_at(contact).await {
                 Ok(()) => tracing::info!("finished the gesture the lost HID session left down on {}", device.udid),
                 Err(e) => tracing::warn!("finishing the gesture left down on {} failed: {e}", device.udid),
             }
         }
-        Ok(g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
+        Ok(handle)
+    }
+
+    /// HID 会话（WDA 不可用时的后备路线）。开不起来就丢掉隧道，下次重建
+    pub(crate) async fn hid(&self, g: &mut Inner) -> crate::error::Result<tokio::sync::OwnedMutexGuard<HidSession>> {
+        let rate = video_bitrate(g);
+        self.hid_at(g, rate).await
+    }
+
+    /// [`Self::hid`], its screen video capped at `max_bitrate` if it has to be opened
+    pub(crate) async fn hid_at(
+        &self,
+        g: &mut Inner,
+        max_bitrate: u32,
+    ) -> crate::error::Result<tokio::sync::OwnedMutexGuard<HidSession>> {
+        let handle = self.hid_handle_at(g, max_bitrate).await?;
+        Ok(handle.lock_owned().await)
     }
 
     async fn hid_do<F>(&self, g: &mut Inner, f: F) -> crate::error::Result<()>
@@ -474,7 +503,10 @@ impl Daemon {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
-        let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
+        let r = {
+            let mut h = self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
+            f(&mut h).await
+        };
         self.hid_done(g, r).await
     }
 
@@ -762,7 +794,7 @@ pub(super) fn reusable_shot(
 }
 
 /// Whether the recently confirmed unlocked state is still within [`UNLOCK_CACHE_TTL`] and outside [`LOCK_SETTLE`].
-fn unlock_cache_fresh(unlocked_at: Option<Instant>, last_lock: Option<Instant>, now: Instant) -> bool {
+pub(crate) fn unlock_cache_fresh(unlocked_at: Option<Instant>, last_lock: Option<Instant>, now: Instant) -> bool {
     if last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE) {
         return false;
     }

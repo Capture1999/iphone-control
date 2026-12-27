@@ -100,6 +100,7 @@ impl Daemon {
         if g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.session.screen_viewers == 0
             && g.session.hid.used.is_none_or(|t| t.elapsed() >= self.cfg.hid_idle)
+            && self.hid_lane.try_lock().is_ok()
             && close_hid(g).await
         {
             tracing::info!(
@@ -112,6 +113,7 @@ impl Daemon {
         }
         let ax_idle = ax_idle_for(self.cfg.hid_idle);
         if g.session.ax_used.is_none_or(|t| t.elapsed() >= ax_idle)
+            && self.ax_lane.try_lock().is_ok()
             && let Some(t) = g.session.tunnel.as_mut().filter(|t| t.ax_open())
         {
             t.close_ax().await;

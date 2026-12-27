@@ -176,8 +176,8 @@ pub(super) const TOUCH_LANDS: Duration = Duration::from_millis(350);
 
 /// Waits until the phone has the touch just sent, and counts [`TOUCH_LANDS`] from then
 async fn touch_arrived(g: &mut Inner) {
-    if let Some(h) = g.session.tunnel.as_mut().and_then(ictl_device::Tunnel::open_hid) {
-        h.wait_arrived().await;
+    if let Some(h) = g.session.tunnel.as_ref().and_then(ictl_device::Tunnel::open_hid_handle) {
+        h.lock().await.wait_arrived().await;
         g.session.hid.used = Some(Instant::now());
     }
 }

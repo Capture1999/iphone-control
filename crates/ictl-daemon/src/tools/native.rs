@@ -25,6 +25,7 @@ pub(super) use app::{NativeLaunchOps, resolve_app_for_url_with, run_native_launc
 pub(crate) use ax::display_size_to_record;
 #[cfg(test)]
 pub(super) use ax::resolve_bundle_for_exe;
+pub(super) use ax::{alert_check_result, next_sparse_pid};
 
 /// See [`IosBackend::drives_natively`]
 fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {

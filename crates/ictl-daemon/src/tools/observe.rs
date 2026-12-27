@@ -80,6 +80,17 @@ impl Daemon {
             self.ensure_unlocked(g).await?;
         }
         let tree = self.tree(g, max_age).await?;
+        Ok(self.format_list_elements(g, &tree, filter, limit))
+    }
+
+    /// Formats a rendered [`Tree`] into the `ListElements` text + structured [`crate::protocol::Data::Elements`].
+    pub(crate) fn format_list_elements(
+        &self,
+        g: &mut Inner,
+        tree: &Tree,
+        filter: &str,
+        limit: usize,
+    ) -> (String, crate::protocol::Data) {
         let els = &tree.elements;
         let shown: Vec<&elements::Element> =
             if filter.is_empty() { els.iter().collect() } else { elements::filter(els, filter) };
@@ -102,11 +113,235 @@ impl Daemon {
         } else {
             String::new()
         };
-        let limited = self.snapshot_note(g, &tree);
-        Ok((
-            if lines.is_empty() { no_elements_text(filter, els.len()) } else { lines.join("\n") } + &more + &limited,
-            data,
-        ))
+        let limited = self.snapshot_note(g, tree);
+        (if lines.is_empty() { no_elements_text(filter, els.len()) } else { lines.join("\n") } + &more + &limited, data)
+    }
+
+    /// Checkout bundle for running a native AX read off `self.inner` on `Lane::Ax`.
+    pub(crate) async fn checkout_native_ax_read(
+        &self,
+        g: &mut Inner,
+    ) -> Option<(
+        Arc<ictl_device::ax::AxSession>,
+        Duration,
+        Duration,
+        bool,
+        Option<(Instant, i64)>,
+        Option<i64>,
+        Option<ictl_ax::ObjectRef>,
+    )> {
+        let device = g.conn.device().cloned()?;
+        let t = self.ensure_tunnel(g, &device).await.ok()?;
+        let reused = t.ax_open();
+        let sb_pid = match t.cached_springboard_pid() {
+            Some(pid) => Some(pid),
+            None => t.ensure_springboard_pid().await.or_else(|| t.springboard_pid_hint()),
+        };
+        let session = t.ax_handle().await.ok()?;
+        let sb_app = t.cached_springboard_app();
+        let known_empty = t.cached_empty_pid();
+        let walk_budget = t.ax_walk_budget();
+        let ax_wait = self.ax_wait();
+        Some((session, ax_wait, walk_budget, reused, known_empty, sb_pid, sb_app))
+    }
+
+    /// Commits a completed off-lock native `ListElements` screen read under `self.inner`, guarding `g.cache.elements`
+    /// and `g.cache.seen` against overwriting fresher post-action state when a concurrent `Lane::Hid` action ran
+    /// after `read_started`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_offlock_list_elements(
+        &self,
+        g: &mut Inner,
+        session: &Arc<ictl_device::ax::AxSession>,
+        mut off: ictl_device::ax::OffLockScreen,
+        read_started: Instant,
+        same_lease: bool,
+        filter: &str,
+        limit: usize,
+    ) -> crate::error::Result<(String, crate::protocol::Data)> {
+        g.session.ax_used = Some(Instant::now());
+        if let Some(t) = g.session.tunnel.as_mut()
+            && t.ax_cached_handle().is_some_and(|cur| Arc::ptr_eq(&cur, session))
+        {
+            t.set_springboard_app(off.springboard_app);
+            if !off.overlays_done {
+                let ov = t.ax_overlays_report(off.screen.app_pid).await;
+                off.screen.apply_overlays(ov);
+            }
+            t.record_empty_pid(
+                off.screen.app.len(),
+                off.screen.app_cutoff,
+                off.screen.springboard_front,
+                off.screen.app_pid,
+                Instant::now(),
+            );
+        }
+        g.dev.ax_restart.record_success();
+        let tree = self.snapshot_tree(g, &off.screen).await?;
+        let has_overlay = off.screen.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+        let app_elements = (!has_overlay).then_some(tree.elements.len());
+        g.cache.sparse_pid = super::native::next_sparse_pid(
+            g.cache.sparse_pid,
+            off.screen.app_pid,
+            off.screen.springboard_front,
+            app_elements,
+            false,
+            Instant::now(),
+        );
+        // Never overwrite cache with a pre-tap read that finished after a concurrent HID gesture acted.
+        if same_lease && g.cache.acted_at.is_none_or(|acted| acted <= read_started) {
+            g.cache.elements = Some((Instant::now(), tree.clone()));
+            g.cache.seen.saw_tree(&tree);
+        }
+        Ok(self.format_list_elements(g, &tree, filter, limit))
+    }
+
+    /// Commits a completed off-lock native `AlertCheck` screen read under `self.inner`.
+    pub(crate) async fn commit_offlock_alert(
+        &self,
+        g: &mut Inner,
+        session: &Arc<ictl_device::ax::AxSession>,
+        mut off: ictl_device::ax::OffLockScreen,
+    ) -> crate::error::Result<(String, Option<String>)> {
+        g.session.ax_used = Some(Instant::now());
+        if let Some(t) = g.session.tunnel.as_mut()
+            && t.ax_cached_handle().is_some_and(|cur| Arc::ptr_eq(&cur, session))
+        {
+            t.set_springboard_app(off.springboard_app);
+            if !off.overlays_done {
+                let ov = t.ax_overlays_report(off.screen.app_pid).await;
+                off.screen.apply_overlays(ov);
+            }
+        }
+        g.dev.ax_restart.record_success();
+        let tree = self.snapshot_tree(g, &off.screen).await?;
+        let res = super::native::alert_check_result(&off.screen, &tree);
+        Ok((res.text, res.alert))
+    }
+
+    /// Runs native `WaitFor` / `WaitForDisappearance` on `Lane::Ax`, releasing `self.inner` during both each
+    /// `remoteAXService` tree walk and each 300 ms poll interval so concurrent `Lane::Hid` gestures never block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn wait_for_native_offlock(
+        &self,
+        pass: &crate::admission::Pass,
+        text: &str,
+        selector: &crate::protocol::ElementSelector,
+        timeout: Duration,
+        disappeared: bool,
+        may_continue: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Result<String> {
+        let t0 = Instant::now();
+        let sel = ui_selector(text, selector);
+        let desc = describe_selector(text, selector);
+        let mut lock: Option<(Instant, Option<bool>)> = None;
+        loop {
+            if !pass.current() {
+                return Err(ictl_l10n::tr!(
+                    "设备连接已变化，请重新查看屏幕",
+                    "The connection changed; observe the screen again"
+                )
+                .into());
+            }
+            let checkout = {
+                let mut g = self.inner.lock().await;
+                self.checkout_native_ax_read(&mut g).await
+            };
+            let screen = match checkout {
+                Some((session, ax_wait, walk_budget, reused, known_empty, sb_pid, sb_app)) => {
+                    let read_res = ictl_device::ax::read_screen_on_session(
+                        &session,
+                        ax_wait,
+                        walk_budget,
+                        reused,
+                        known_empty,
+                        sb_pid,
+                        sb_app,
+                        true,
+                    )
+                    .await;
+                    let mut g = self.inner.lock().await;
+                    if !pass.current() {
+                        return Err(ictl_l10n::tr!(
+                            "设备连接已变化，请重新查看屏幕",
+                            "The connection changed; observe the screen again"
+                        )
+                        .into());
+                    }
+                    g.session.ax_used = Some(Instant::now());
+                    match read_res {
+                        Ok(mut off) if !off.needs_reconnect => {
+                            if let Some(t) = g.session.tunnel.as_mut()
+                                && t.ax_cached_handle().is_some_and(|cur| Arc::ptr_eq(&cur, &session))
+                            {
+                                t.set_springboard_app(off.springboard_app);
+                                if !off.overlays_done {
+                                    let ov = t.ax_overlays_report(off.screen.app_pid).await;
+                                    off.screen.apply_overlays(ov);
+                                }
+                            }
+                            g.dev.ax_restart.record_success();
+                            off.screen
+                        }
+                        _ => {
+                            if let Some(t) = g.session.tunnel.as_mut()
+                                && let Some(s) = t.take_ax_if_same(&session)
+                            {
+                                s.close().await;
+                            }
+                            self.ax_snapshot(&mut g, self.ax_wait(), true).await?
+                        }
+                    }
+                }
+                None => {
+                    let mut g = self.inner.lock().await;
+                    self.ax_snapshot(&mut g, self.ax_wait(), true).await?
+                }
+            };
+            let step = {
+                let mut g = self.inner.lock().await;
+                if !pass.current() {
+                    return Err(ictl_l10n::tr!(
+                        "设备连接已变化，请重新查看屏幕",
+                        "The connection changed; observe the screen again"
+                    )
+                    .into());
+                }
+                let tree = self.snapshot_tree(&mut g, &screen).await?;
+                match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
+                    Some(result) if !disappeared => Ok(Some(result)),
+                    Some(result) => {
+                        let locked = match lock {
+                            Some((at, answer)) if at.elapsed() < Duration::from_secs(1) => answer,
+                            _ => {
+                                let answer = self.native_locked(&mut g).await.ok();
+                                lock = Some((Instant::now(), answer));
+                                answer
+                            }
+                        };
+                        match locked {
+                            Some(true) => Err(wait_locked()),
+                            Some(false) if !screen.springboard_front => Ok(Some(result)),
+                            _ => Ok(None),
+                        }
+                    }
+                    None => Ok(None),
+                }
+            };
+            match step? {
+                Some(done) => return Ok(done),
+                None => {
+                    if t0.elapsed() >= timeout {
+                        let why = if disappeared { Waited::Present } else { Waited::NotAppeared };
+                        return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why));
+                    }
+                    if !may_continue() {
+                        return Err(wait_interrupted(&desc, t0.elapsed()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
+                }
+            }
+        }
     }
 
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
@@ -248,7 +483,7 @@ impl Daemon {
     /// Live HEVC screen feed when running natively with an already-open HID media stream.
     fn native_screen_feed(&self, g: &mut Inner) -> Option<ictl_device::ScreenFeed> {
         match self.route(g) {
-            Route::Native => g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed()),
+            Route::Native => g.session.tunnel.as_ref().and_then(Tunnel::hid_screen_feed),
             Route::Wda { .. } | Route::Hid | Route::Unavailable => None,
         }
     }

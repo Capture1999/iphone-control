@@ -1,6 +1,7 @@
 //! The screen's elements through remoteAXService ([`ictl_ax`]), without WebDriverAgent: the session lives on the
 //! tunnel like the HID session, and is opened again when the phone closed it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ictl_ax::{Element, ObjectRef};
@@ -194,12 +195,78 @@ impl Tunnel {
         CONNECT_WAIT.max(self.ax_request_timeout)
     }
 
-    /// Walk budget for reading the frontmost app's tree: at least [`WALK_BUDGET`], and always at least
+    /// Walk budget for reading the frontmost app's tree: at least `WALK_BUDGET`, and always at least
     /// `ax_request_timeout + 2 s` so a stalled root hits the per-request reply timeout (`AxUnanswered`) instead of
     /// collapsing into an empty `WalkCutoff::Timeout` (`AxEmpty`), while still leaving room to walk children once a
     /// brief stall clears.
-    fn ax_walk_budget(&self) -> Duration {
+    pub fn ax_walk_budget(&self) -> Duration {
         WALK_BUDGET.max(self.ax_request_timeout + Duration::from_secs(2))
+    }
+
+    /// Returns a cloned handle to an already-open `remoteAXService` session without performing I/O.
+    pub fn ax_cached_handle(&self) -> Option<Arc<AxSession>> {
+        self.ax.as_ref().filter(|s| !s.is_closed()).cloned()
+    }
+
+    /// Opens (or reuses) the accessibility session and returns a shared handle so callers can run slow walks off the
+    /// daemon's central device lock.
+    pub async fn ax_handle(&mut self) -> Result<Arc<AxSession>> {
+        let _ = self.ax().await?;
+        Ok(Arc::clone(self.ax.as_ref().expect("just opened")))
+    }
+
+    /// Removes and returns the stored AX session only if it is the exact same `Arc` instance as `handle` (preventing
+    /// a late error from dropping a newly reopened session).
+    pub fn take_ax_if_same(&mut self, handle: &Arc<AxSession>) -> Option<Arc<AxSession>> {
+        if self.ax.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, handle)) {
+            self.ax_cache.on_ax_session_reset();
+            self.ax.take()
+        } else {
+            None
+        }
+    }
+
+    /// Currently cached SpringBoard PID if still within `SPRINGBOARD_RECHECK`.
+    pub fn cached_springboard_pid(&self) -> Option<i64> {
+        self.ax_cache.fresh_pid(Instant::now())
+    }
+
+    /// Currently cached SpringBoard PID regardless of TTL (no RPC).
+    pub fn springboard_pid_hint(&self) -> Option<i64> {
+        self.ax_cache.pid()
+    }
+
+    /// Ensures SpringBoard's PID has been refreshed within `SPRINGBOARD_RECHECK`.
+    pub async fn ensure_springboard_pid(&mut self) -> Option<i64> {
+        self.springboard_pid().await
+    }
+
+    /// Cached SpringBoard application element handle for the current AX session.
+    pub fn cached_springboard_app(&self) -> Option<ObjectRef> {
+        self.ax_cache.springboard_app
+    }
+
+    /// Updates the cached SpringBoard application element handle after an off-lock overlay walk.
+    pub fn set_springboard_app(&mut self, app: Option<ObjectRef>) {
+        self.ax_cache.springboard_app = app;
+    }
+
+    /// Remembered empty non-SpringBoard app PID for the current AX session.
+    pub fn cached_empty_pid(&self) -> Option<(Instant, i64)> {
+        self.ax_cache.ax_empty_pid
+    }
+
+    /// Updates the per-session remembered empty-app PID after an off-lock AX read commits.
+    pub fn record_empty_pid(
+        &mut self,
+        len: usize,
+        cutoff: Option<ictl_ax::WalkCutoff>,
+        springboard_front: bool,
+        app_pid: i64,
+        now: Instant,
+    ) {
+        self.ax_cache.ax_empty_pid =
+            next_empty_pid(self.ax_cache.ax_empty_pid, len, cutoff, springboard_front, app_pid, now);
     }
 
     /// The session, opened (again) if needed
@@ -248,9 +315,9 @@ impl Tunnel {
             let hs_wait = rem2.min(self.ax_connect_wait());
             let s = AxSession::connect(stream, hs_wait).await?.with_request_timeout(self.ax_request_timeout);
             tracing::debug!("remoteAXService: opened");
-            self.ax = Some(s);
+            self.ax = Some(Arc::new(s));
         }
-        Ok(self.ax.as_ref().expect("just opened"))
+        Ok(self.ax.as_deref().expect("just opened"))
     }
 
     /// Closes the session (the phone turns its accessibility runtime off for us)
@@ -563,7 +630,7 @@ impl Tunnel {
             // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
             let _ = self.ax_within(deadline).await?;
             let mut root_slot = self.ax_cache.springboard_app;
-            let s = self.ax.as_ref().expect("just opened");
+            let s = self.ax.as_deref().expect("just opened");
             let res = walk_overlay_with_session(
                 s,
                 &mut root_slot,
@@ -1180,7 +1247,7 @@ impl Tunnel {
         let session = ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
             .await
             .expect("test AX duplex handshake");
-        self.ax = Some(session);
+        self.ax = Some(Arc::new(session));
         if let Some(pid) = springboard_pid {
             self.ax_cache.observe_processes(
                 &[(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
@@ -1189,6 +1256,431 @@ impl Tunnel {
         }
         server
     }
+}
+
+/// Result of an off-lock accessibility read executed directly on a shared [`AxSession`] without holding the
+/// daemon's central device lock (`Inner`).
+#[derive(Debug, Clone)]
+pub struct OffLockScreen {
+    pub screen: AxScreen,
+    /// Updated SpringBoard application element handle (to sync back into `Tunnel` under `Inner`).
+    pub springboard_app: Option<ObjectRef>,
+    /// True when the read hit an empty/stale-session condition that should fall back to synchronized reconnect/retry.
+    pub needs_reconnect: bool,
+    /// True when SpringBoard overlays were already read (or not needed because SpringBoard is frontmost).
+    pub overlays_done: bool,
+}
+
+/// Runs a screen read directly against `session` without borrowing [`Tunnel`], allowing concurrent HID gestures to
+/// proceed on the same tunnel while the AX attribute walk is in flight.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_screen_on_session(
+    session: &AxSession,
+    wait: Duration,
+    walk_budget: Duration,
+    reused: bool,
+    known_empty_pid: Option<(Instant, i64)>,
+    sb_pid: Option<i64>,
+    mut sb_app: Option<ObjectRef>,
+    overlays: bool,
+) -> Result<OffLockScreen> {
+    let app = frontmost(session, wait).await?;
+    let (elements, app_cutoff) = session.walk_report(app, WALK_LIMIT, walk_budget, 0).await?;
+    let now = Instant::now();
+    if should_reconnect_ax(elements.len(), app_cutoff, reused, known_empty_pid, app.pid, now) || elements.is_empty() {
+        return Ok(OffLockScreen {
+            screen: AxScreen {
+                app: elements,
+                app_complete: app_cutoff.is_none(),
+                app_cutoff,
+                overlays: Vec::new(),
+                overlays_complete: true,
+                overlays_cutoff: None,
+                app_pid: app.pid,
+                springboard_front: is_springboard_front(sb_pid, app.pid),
+                at: now,
+            },
+            springboard_app: sb_app,
+            needs_reconnect: true,
+            overlays_done: false,
+        });
+    }
+    let springboard_front = is_springboard_front(sb_pid, app.pid);
+    let (ov_els, ov_cutoff, overlays_done) = if !overlays || springboard_front {
+        (Vec::new(), None, true)
+    } else if let Some(sb) = sb_pid {
+        let deadline = tokio::time::Instant::now() + OVERLAY_BUDGET;
+        match walk_overlay_with_session(session, &mut sb_app, sb, OVERLAY_LIMIT, deadline).await {
+            Ok((els, cut)) => (els, cut, true),
+            Err(_) => {
+                // SpringBoard may have resprung under a new PID; let caller refresh SpringBoard PID under Inner.
+                sb_app = None;
+                (Vec::new(), None, false)
+            }
+        }
+    } else {
+        (Vec::new(), None, false)
+    };
+    Ok(OffLockScreen {
+        screen: AxScreen {
+            app: elements,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
+            overlays: ov_els,
+            overlays_complete: ov_cutoff.is_none(),
+            overlays_cutoff: ov_cutoff,
+            app_pid: app.pid,
+            springboard_front,
+            at: Instant::now(),
+        },
+        springboard_app: sb_app,
+        needs_reconnect: false,
+        overlays_done,
+    })
+}
+
+/// Runs a lightweight system-alert read directly against `session` without borrowing [`Tunnel`].
+pub async fn read_alert_on_session(
+    session: &AxSession,
+    wait: Duration,
+    walk_budget: Duration,
+    reused: bool,
+    sb_pid: Option<i64>,
+    mut sb_app: Option<ObjectRef>,
+) -> Result<OffLockScreen> {
+    let app = frontmost(session, wait).await?;
+    let springboard_front = is_springboard_front(sb_pid, app.pid);
+    if !springboard_front {
+        let Some(sb) = sb_pid else {
+            return Ok(OffLockScreen {
+                screen: AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays: Vec::new(),
+                    overlays_complete: true,
+                    overlays_cutoff: None,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                },
+                springboard_app: sb_app,
+                needs_reconnect: false,
+                overlays_done: false,
+            });
+        };
+        let deadline = tokio::time::Instant::now() + OVERLAY_BUDGET;
+        return match walk_overlay_with_session(session, &mut sb_app, sb, OVERLAY_LIMIT, deadline).await {
+            Ok((els, cut)) => Ok(OffLockScreen {
+                screen: AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays: els,
+                    overlays_complete: cut.is_none(),
+                    overlays_cutoff: cut,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                },
+                springboard_app: sb_app,
+                needs_reconnect: false,
+                overlays_done: true,
+            }),
+            Err(_) => Ok(OffLockScreen {
+                screen: AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays: Vec::new(),
+                    overlays_complete: true,
+                    overlays_cutoff: None,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                },
+                springboard_app: None,
+                needs_reconnect: true,
+                overlays_done: false,
+            }),
+        };
+    }
+    let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
+    let (elements, app_cutoff) = session.walk_report(app, WALK_LIMIT, walk_budget, prune).await?;
+    let now = Instant::now();
+    let needs_reconnect =
+        should_reconnect_ax(elements.len(), app_cutoff, reused, None, app.pid, now) || elements.is_empty();
+    Ok(OffLockScreen {
+        screen: AxScreen {
+            app: elements,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: app.pid,
+            springboard_front: true,
+            at: now,
+        },
+        springboard_app: sb_app,
+        needs_reconnect,
+        overlays_done: true,
+    })
+}
+
+/// Test-only controller for a duplex `remoteAXService` server that can pause `ATTRIBUTES` walks behind a gate
+/// so concurrency tests can prove `Lane::Hid` and `Lane::Ax` execute concurrently without HoL blocking.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct TestSlowAxController {
+    pub entered_walk: Arc<tokio::sync::Notify>,
+    pub release_walk: Arc<tokio::sync::Notify>,
+    hold_walks: Arc<std::sync::atomic::AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for TestSlowAxController {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl TestSlowAxController {
+    pub fn set_hold_walks(&self, hold: bool) {
+        self.hold_walks.store(hold, std::sync::atomic::Ordering::SeqCst);
+        if !hold {
+            self.release_walk.notify_waiters();
+        }
+    }
+}
+
+/// Spins up a duplex `Tunnel` + `AxSession` whose `ATTRIBUTES` walk optionally parks on `release_walk`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub async fn test_slow_ax_tunnel(
+    pid: i64,
+    button_label: &str,
+    hold_walks_initially: bool,
+) -> (Tunnel, tokio::io::DuplexStream, TestSlowAxController) {
+    use ictl_ax::{Obj, archive, dtx, session::request, tree::attr};
+    use plist::{Dictionary, Uid, Value};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    fn cls(name: &str) -> Value {
+        let mut d = Dictionary::new();
+        d.insert("$classname".into(), Value::String(name.into()));
+        d.insert("$classes".into(), Value::Array(vec![Value::String(name.into())]));
+        Value::Dictionary(d)
+    }
+
+    fn wrap_archive(mut objs: Vec<Value>) -> Vec<u8> {
+        let mut objects = vec![Value::String("$null".into())];
+        objects.append(&mut objs);
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+        let mut root = Dictionary::new();
+        root.insert("$version".into(), Value::Integer(100_000u64.into()));
+        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        root.insert("$top".into(), Value::Dictionary(top));
+        root.insert("$objects".into(), Value::Array(objects));
+        let mut out = Vec::new();
+        Value::Dictionary(root).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    fn rect_val(x: f64, y: f64, w: f64, h: f64, objs: &mut Vec<Value>) -> Uid {
+        let s_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String(format!("{{{{{x}, {y}}}, {{{w}, {h}}}}}")));
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSValue"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.special".into(), Value::Integer(3i64.into()));
+        d.insert("NS.rectval".into(), Value::Uid(s_uid));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn trans_obj(pid: i64, id: u64, is_app: bool, objs: &mut Vec<Value>) -> Uid {
+        let id_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Integer(id.into()));
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslationObject"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("pid".into(), Value::Integer(pid.into()));
+        d.insert("objectID".into(), Value::Uid(id_uid));
+        d.insert("isApplicationElement".into(), Value::Boolean(is_app));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn ns_dict(pairs: Vec<(Value, Uid)>, objs: &mut Vec<Value>) -> Uid {
+        let mut keys = Vec::with_capacity(pairs.len());
+        let mut vals = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let ku = Uid::new((objs.len() + 1) as u64);
+            objs.push(k);
+            keys.push(Value::Uid(ku));
+            vals.push(Value::Uid(v));
+        }
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSDictionary"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.keys".into(), Value::Array(keys));
+        d.insert("NS.objects".into(), Value::Array(vals));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn ns_array(items: Vec<Uid>, objs: &mut Vec<Value>) -> Uid {
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSArray"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.objects".into(), Value::Array(items.into_iter().map(Value::Uid).collect()));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn encode_frontmost(pid: i64) -> Vec<u8> {
+        let mut objs = vec![Value::String("$placeholder".into())];
+        let app_u = trans_obj(pid, 1, true, &mut objs);
+        let resp_cls = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslatorResponse"));
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(app_u));
+        objs[0] = Value::Dictionary(resp);
+        wrap_archive(objs)
+    }
+
+    fn encode_attrs(
+        pid: i64,
+        id: u64,
+        label: &str,
+        xc_type: i64,
+        frame: (f64, f64, f64, f64),
+        child: Option<u64>,
+    ) -> Vec<u8> {
+        let mut objs = vec![Value::String("$placeholder".into())];
+        let obj_u = trans_obj(pid, id, id == 1, &mut objs);
+        let lbl_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String(label.into()));
+        let xc_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Integer(xc_type.into()));
+        let rect_u = rect_val(frame.0, frame.1, frame.2, frame.3, &mut objs);
+        let kids_u = if let Some(cid) = child {
+            let cu = trans_obj(pid, cid, false, &mut objs);
+            ns_array(vec![cu], &mut objs)
+        } else {
+            ns_array(vec![], &mut objs)
+        };
+        let dict_u = ns_dict(
+            vec![
+                (Value::Integer((attr::LABEL as i64).into()), lbl_u),
+                (Value::Integer((attr::AUTOMATION_TYPE as i64).into()), xc_u),
+                (Value::Integer((attr::FRAME as i64).into()), rect_u),
+                (Value::Integer((attr::CHILDREN as i64).into()), kids_u),
+            ],
+            &mut objs,
+        );
+        let resp_cls = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslatorResponse"));
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+        resp.insert("associatedTranslationObject".into(), Value::Uid(obj_u));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(dict_u));
+        objs[0] = Value::Dictionary(resp);
+        wrap_archive(objs)
+    }
+
+    let entered_walk = Arc::new(tokio::sync::Notify::new());
+    let release_walk = Arc::new(tokio::sync::Notify::new());
+    let hold_walks = Arc::new(AtomicBool::new(hold_walks_initially));
+    let entered_srv = entered_walk.clone();
+    let release_srv = release_walk.clone();
+    let hold_srv = hold_walks.clone();
+    let label = button_label.to_owned();
+
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let server = tokio::spawn(async move {
+        let (mut r, mut w) = tokio::io::split(theirs);
+        while let Ok(f) = dtx::read_frame(&mut r).await {
+            match f.selector().as_deref() {
+                Some("deviceAPIVersion") => {
+                    let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                    if w.write_all(&rep).await.is_err() {
+                        return;
+                    }
+                }
+                Some("clientNeedsAccessibility:") => break,
+                _ => {}
+            }
+        }
+        let mut next_id = 500u32;
+        while let Ok(f) = dtx::read_frame(&mut r).await {
+            if f.selector().as_deref() != Some("processDataFromHost:") {
+                continue;
+            }
+            let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+            let Ok(req) = archive::decode(&inner) else { continue };
+            let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
+            let body = match req_type {
+                request::FRONTMOST_APP => encode_frontmost(pid),
+                request::ATTRIBUTES => {
+                    let oid =
+                        req.field("translation").and_then(|t| t.field("objectID")).and_then(Obj::as_int).unwrap_or(1)
+                            as u64;
+                    if oid == 1 && hold_srv.load(Ordering::SeqCst) {
+                        let waiter = release_srv.notified();
+                        tokio::pin!(waiter);
+                        waiter.as_mut().enable();
+                        entered_srv.notify_waiters();
+                        if hold_srv.load(Ordering::SeqCst) {
+                            waiter.await;
+                        }
+                    }
+                    if oid == 1 {
+                        encode_attrs(pid, 1, "DemoApp", 2, (0.0, 0.0, 390.0, 844.0), Some(2))
+                    } else {
+                        encode_attrs(pid, 2, &label, 9, (20.0, 100.0, 120.0, 44.0), None)
+                    }
+                }
+                _ => continue,
+            };
+            let id = next_id;
+            next_id += 1;
+            let msg = dtx::invocation(id, "processDataFromRemoteDevice:", vec![archive::encode_data(&body)], false);
+            if w.write_all(&msg).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let session =
+        ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2)).await.unwrap();
+    let (mut tunnel, peer) = Tunnel::for_test_duplex();
+    tunnel.ax_cache.observe_processes(
+        &[(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())],
+        Instant::now(),
+    );
+    tunnel.set_ax_session_for_test(session);
+    (tunnel, peer, TestSlowAxController { entered_walk, release_walk, hold_walks, server })
 }
 
 #[cfg(test)]
@@ -2537,6 +3029,7 @@ mod wedge_tests {
                 uuid: String::new(),
             },
             hid: None,
+            hid_meta: None,
             ax: None,
             ax_cache: SpringBoardCache::default(),
             screenshots: None,
@@ -2701,7 +3194,7 @@ mod wedge_tests {
             .await
             .unwrap();
         let (mut tunnel, _peer) = Tunnel::for_test_duplex();
-        tunnel.ax = Some(session);
+        tunnel.ax = Some(Arc::new(session));
 
         let disp = |id: i64, unique: &str, primary: bool, active: bool| crate::display::DeviceDisplay {
             id,

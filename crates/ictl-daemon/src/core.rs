@@ -645,6 +645,14 @@ pub struct Daemon {
     /// The kept Web Inspector connection (developer tools), separate from `inner` so a slow page doesn't hold up
     /// taps and screenshots; see [`crate::web`]
     pub(crate) web: Mutex<Option<crate::web::WebConn>>,
+    /// Serializes native AX observation requests (`Lane::Ax`) independently of HID gestures (`Lane::Hid`) so slow
+    /// `remoteAXService` walks never hold `inner` or HoL-block pointer/keyboard input.
+    /// Strict lock order: `select_latch -> hid_lane -> ax_lane -> inner` (never inverted).
+    pub(crate) ax_lane: Mutex<()>,
+    /// Serializes HID pointer/keyboard gestures (`Lane::Hid`) independently of AX reads (`Lane::Ax`) so slow
+    /// drags/long-presses never hold `inner` or HoL-block screen observations.
+    /// Strict lock order: `select_latch -> hid_lane -> ax_lane -> inner` (never inverted).
+    pub(crate) hid_lane: Mutex<()>,
     pub(crate) heartbeat: crate::watchdog::Heartbeat,
     /// AI tasks: who may act on the phone while one runs (see [`ictl_tasks`])
     pub(crate) tasks: ictl_tasks::Tasks,
@@ -738,6 +746,10 @@ pub struct Daemon {
     /// unit tests exercise real post-scroll settling, overlay attachment, and foreground-PID verification.
     #[cfg(test)]
     pub(crate) test_search_scroll: std::sync::Mutex<std::collections::VecDeque<TestScrollStep>>,
+    /// Test-only off-lock HID executor for `Lane::Hid` concurrency tests (invoked strictly AFTER `inner` is released
+    /// while `hid_lane` and `Gate::Pass` are held).
+    #[cfg(test)]
+    pub(crate) test_hid_lane: std::sync::Mutex<Option<TestHidLaneHook>>,
 }
 
 #[cfg(test)]
@@ -752,6 +764,11 @@ impl Drop for TestWaiting<'_> {
         self.0.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+#[cfg(test)]
+pub(crate) type TestHidLaneHook = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send>> + Send + Sync,
+>;
 
 #[cfg(test)]
 pub(crate) type TestDoctorEndpointsFn = dyn Fn() -> Result<Vec<Endpoint>, String> + Send + Sync;
@@ -1193,6 +1210,8 @@ impl Daemon {
             mjpeg_route: watch::channel(None).0,
             mux_session: watch::channel(0).0,
             web: Mutex::new(None),
+            ax_lane: Mutex::new(()),
+            hid_lane: Mutex::new(()),
             heartbeat: Heartbeat::new(),
             tasks,
             wake: Arc::default(),
@@ -1240,6 +1259,8 @@ impl Daemon {
             test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_search_scroll: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            test_hid_lane: std::sync::Mutex::new(None),
         })
     }
 
@@ -1456,9 +1477,9 @@ impl Daemon {
         if g.session.hid.touch_rotation.is_some() {
             close_hid(g).await;
         } else if let Some((size, _)) = sample
-            && let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid)
+            && let Some(t) = g.session.tunnel.as_ref()
         {
-            hid.screen = size;
+            t.set_hid_screen(size);
         }
         true
     }

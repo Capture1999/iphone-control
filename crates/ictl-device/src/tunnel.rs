@@ -2,6 +2,7 @@
 //! process helpers.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use idevice::{
@@ -57,6 +58,14 @@ async fn write_back(
     }
 }
 
+/// Immutable metadata captured when a [`HidSession`] opens so synchronous accessors never contend on the
+/// off-lock HID session mutex while a gesture is running.
+pub(crate) struct HidMeta {
+    pub(crate) display_id: i64,
+    pub(crate) max_bitrate: u32,
+    pub(crate) screen_feed: Option<crate::ScreenFeed>,
+}
+
 /// 一条活着的隧道。HID、截图、cryptexd 都经它访问 RSD 服务；丢掉它隧道就断了。
 ///
 /// HID 会话归隧道所有：它持有屏幕媒体流，必须在隧道断开之前停掉，否则手机端一直挂着这个会话
@@ -65,9 +74,10 @@ async fn write_back(
 pub struct Tunnel {
     pub(crate) adapter: AdapterHandle,
     pub(crate) handshake: RsdHandshake,
-    pub(crate) hid: Option<HidSession>,
+    pub(crate) hid: Option<Arc<tokio::sync::Mutex<HidSession>>>,
+    pub(crate) hid_meta: Option<HidMeta>,
     /// remoteAXService（[`ax`]），用时才开
-    pub(crate) ax: Option<ax::AxSession>,
+    pub(crate) ax: Option<Arc<ax::AxSession>>,
     /// 本隧道上的 SpringBoard 进程号、应用元素及空树抑制缓存（[`ax::SpringBoardCache`]）
     pub(crate) ax_cache: ax::SpringBoardCache,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
@@ -113,6 +123,7 @@ impl Tunnel {
             adapter,
             handshake,
             hid: None,
+            hid_meta: None,
             ax: None,
             ax_cache: ax::SpringBoardCache::default(),
             screenshots: None,
@@ -171,6 +182,14 @@ impl Tunnel {
     #[doc(hidden)]
     pub fn seed_displays_for_test(&mut self, list: &[display::DeviceDisplay]) {
         self.display.listed(std::time::Instant::now(), list, &self.display_wish);
+    }
+
+    /// Test-only helper to attach an in-memory `remoteAXService` session directly to this tunnel.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_ax_session_for_test(&mut self, session: ax::AxSession) {
+        self.ax_cache.on_ax_session_reset();
+        self.ax = Some(Arc::new(session));
     }
 
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
@@ -256,23 +275,68 @@ impl Tunnel {
         .await
     }
 
-    /// HID 会话；没有就开一个：先启动显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），再连
-    /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
-    pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {
+    /// Opens (if needed) and returns a shared handle to the HID session so callers can execute HID gestures
+    /// without holding the daemon's central device lock across slow drags or long-presses.
+    pub async fn hid_handle(
+        &mut self,
+        screen: ScreenSize,
+        max_bitrate: u32,
+    ) -> Result<Arc<tokio::sync::Mutex<HidSession>>> {
         if self.hid.is_none() {
             // the HID gate's screen stream must be for the display in use, or touches go nowhere (a foldable)
             let display = self.target_display().await;
             // 各步自带时限（见 HidSession::open）：不能在这里整体取消，否则起来一半的媒体流没人停
             let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display).await?;
-            self.hid = Some(h);
+            self.hid_meta = Some(HidMeta {
+                display_id: h.display_id(),
+                max_bitrate: h.max_bitrate(),
+                screen_feed: h.screen_feed(),
+            });
+            self.hid = Some(Arc::new(tokio::sync::Mutex::new(h)));
         }
-        let h = self.hid.as_mut().expect("刚建好");
-        h.screen = screen.portrait();
-        Ok(h)
+        let handle = Arc::clone(self.hid.as_ref().expect("刚建好"));
+        handle.lock().await.screen = screen.portrait();
+        Ok(handle)
+    }
+
+    /// HID 会话；没有就开一个：先启动显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），再连
+    /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
+    pub async fn hid(
+        &mut self,
+        screen: ScreenSize,
+        max_bitrate: u32,
+    ) -> Result<tokio::sync::OwnedMutexGuard<HidSession>> {
+        let handle = self.hid_handle(screen, max_bitrate).await?;
+        Ok(handle.lock_owned().await)
     }
 
     pub fn hid_open(&self) -> bool {
         self.hid.is_some()
+    }
+
+    /// Display ID of the currently open HID session, if any (non-blocking).
+    pub fn hid_display_id(&self) -> Option<i64> {
+        self.hid_meta.as_ref().map(|m| m.display_id)
+    }
+
+    /// Screen video bitrate cap of the currently open HID session, if any (non-blocking).
+    pub fn hid_max_bitrate(&self) -> Option<u32> {
+        self.hid_meta.as_ref().map(|m| m.max_bitrate)
+    }
+
+    /// Live HEVC screen feed of the currently open HID session, if any (non-blocking).
+    pub fn hid_screen_feed(&self) -> Option<crate::ScreenFeed> {
+        self.hid_meta.as_ref().and_then(|m| m.screen_feed.clone())
+    }
+
+    /// Best-effort synchronous update of the open HID session's portrait screen size (skipped if a gesture holds the
+    /// session lock; the next `hid_handle` refreshes it before sending).
+    pub fn set_hid_screen(&self, screen: ScreenSize) {
+        if let Some(h) = self.hid.as_ref()
+            && let Ok(mut guard) = h.try_lock()
+        {
+            guard.screen = screen.portrait();
+        }
     }
 
     /// The display screenshots and HID go to on a phone with more than one ([`display`]): the active one, or the one
@@ -386,12 +450,12 @@ impl Tunnel {
 
     /// Where the open HID session has a finger down (HID coordinates), if it has
     pub fn hid_contact(&self) -> Option<(u16, u16)> {
-        self.hid.as_ref().and_then(HidSession::contact)
+        self.hid.as_ref().and_then(|h| h.try_lock().ok().and_then(|g| g.contact()))
     }
 
-    /// The HID session if it is already open (no request to the phone)
-    pub fn open_hid(&mut self) -> Option<&mut HidSession> {
-        self.hid.as_mut()
+    /// Shared handle to the already-open HID session, without opening a new one.
+    pub fn open_hid_handle(&self) -> Option<Arc<tokio::sync::Mutex<HidSession>>> {
+        self.hid.clone()
     }
 
     /// 经剪贴板输入文字（HID 后备路线输入中文等非 ASCII 用），HID 会话要已经开着（[`Self::hid`]）：
@@ -406,7 +470,7 @@ impl Tunnel {
     /// 手机不确认按键，没有输入框获得焦点时什么也粘不上，结果要看屏幕
     pub async fn paste_text(&mut self, text: &str) -> Result<Option<PendingRestore>> {
         let Tunnel { adapter, handshake, hid, pasteboard, .. } = self;
-        let Some(hid) = hid.as_mut() else {
+        let Some(hid) = hid.as_ref() else {
             return Err(DeviceError::InvalidInput(ictl_l10n::text!("HID 会话没开", "The HID session isn't open")));
         };
         if !pasteboard::supported(handshake) {
@@ -444,7 +508,7 @@ impl Tunnel {
                 "The text read back from the pasteboard didn't match what was written; nothing was pasted"
             )));
         }
-        hid.paste_shortcut().await.map_err(|e| {
+        hid.lock().await.paste_shortcut().await.map_err(|e| {
             DeviceError::Idevice(ictl_l10n::trf!(
                 "按 Cmd-V 失败（可能已经按下，先截图确认）：{e}",
                 "Pressing Cmd-V failed (it may have gone through; take a screenshot first): {e}"
@@ -471,9 +535,15 @@ impl Tunnel {
 
     /// 停掉 HID 会话（含屏幕媒体流），隧道保留
     pub async fn close_hid(&mut self) -> bool {
+        self.hid_meta = None;
         if let Some(h) = self.hid.take() {
             // boxed: the future holds the whole session, and callers that may close it would carry that
-            return tokio::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await.unwrap_or(false);
+            return tokio::time::timeout(
+                Duration::from_secs(3),
+                Box::pin(async move { h.lock().await.close_in_place().await }),
+            )
+            .await
+            .unwrap_or(false);
         }
         false
     }

@@ -669,13 +669,18 @@ impl HidSession {
         self.stream.as_ref().map(|s| s.feed())
     }
 
-    /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
-    pub async fn close(mut self) -> bool {
+    /// Stops the screen media stream and releases any tracked finger/key/button state in place.
+    pub async fn close_in_place(&mut self) -> bool {
         run_close_actions(&mut self.recovery, &mut self.indigo, &mut self.touch, Duration::from_millis(500)).await;
         if let Some(s) = self.stream.take() {
             return s.stop().await;
         }
         false
+    }
+
+    /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
+    pub async fn close(mut self) -> bool {
+        self.close_in_place().await
     }
 }
 

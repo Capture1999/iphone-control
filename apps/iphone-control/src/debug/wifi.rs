@@ -172,7 +172,7 @@ async fn check_native(tunnel: &mut Tunnel, screen: ScreenSize, tap: &[f64]) -> a
     let tree = tunnel.ax_screen(Duration::from_secs(5), true).await?;
     println!("AX: {} elements in {:?}", tree.app.len(), started.elapsed());
     let started = Instant::now();
-    let hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
+    let mut hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
     let feed = hid.screen_feed().ok_or_else(|| anyhow::anyhow!("HEVC feed unavailable"))?;
     let mut frames = feed.subscribe().ok_or_else(|| anyhow::anyhow!("HEVC feed closed"))?;
     let key = tokio::time::timeout(Duration::from_secs(15), async {

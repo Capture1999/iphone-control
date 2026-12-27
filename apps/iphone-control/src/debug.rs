@@ -214,7 +214,7 @@ async fn e2e_with_wda(
     // HID 路线：同样的点击和 Home，以 WDA 的前台 App 判断是否生效
     let screen = wda.screen_size().await?;
     let t = Instant::now();
-    let hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
+    let mut hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
     check(ictl_l10n::tr!("打开 HID 会话", "open HID session"), t, true, String::new())?;
     let r = async {
         let t = Instant::now();
@@ -232,6 +232,7 @@ async fn e2e_with_wda(
         check("HID Home", t, now == SPRINGBOARD, ictl_l10n::trf!("前台 {now}", "foreground {now}"))
     }
     .await;
+    drop(hid);
     // 停掉屏幕媒体流，否则手机端一直挂着
     tunnel.close_hid().await;
     r
@@ -322,7 +323,7 @@ pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow
         Check::Hid { x, y } => {
             let mut t = device.open_tunnel().await?;
             let r = async {
-                let hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
+                let mut hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
                 hid.tap(x, y).await?;
                 println!(
                     "{}",
@@ -346,7 +347,7 @@ pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow
         Check::Type { text } => {
             let mut t = device.open_tunnel().await?;
             let r = async {
-                let hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
+                let mut hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
                 hid.type_ascii(&text).await
             }
             .await;

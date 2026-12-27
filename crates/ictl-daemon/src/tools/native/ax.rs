@@ -459,8 +459,8 @@ impl Daemon {
                 {
                     g.persisted.save_async(self.cfg.state_file()).await;
                     self.update_display(g, None).await;
-                    if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
-                        hid.screen = r.portrait();
+                    if let Some(t) = g.session.tunnel.as_ref() {
+                        t.set_hid_screen(r);
                     }
                 }
                 r
@@ -774,7 +774,7 @@ impl Daemon {
         }
     }
 
-    pub(in crate::tools) async fn snapshot_tree(
+    pub(crate) async fn snapshot_tree(
         &self,
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,
@@ -996,7 +996,7 @@ impl Daemon {
 
 /// Builds an [`AlertCheckResult`] from a raw alert snapshot and its rendered [`Tree`], marking `complete = true` only
 /// when both `screen.overlays_complete` and `!tree.incomplete` hold.
-pub(super) fn alert_check_result(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> AlertCheckResult {
+pub(crate) fn alert_check_result(screen: &ictl_device::ax::AxScreen, tree: &Tree) -> AlertCheckResult {
     let complete = screen.overlays_complete && !tree.incomplete;
     let (text, alert) = match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
         Some(text) => (alert_msg(&text), Some(text)),
@@ -1162,7 +1162,7 @@ pub(super) fn is_known_sparse(
 /// switching to SpringBoard, switching to another PID, reading with a SpringBoard overlay present
 /// (`app_elements: None`, where the app's own element count cannot be isolated), or reading a tree with at least
 /// `VISUAL_SETTLE_BELOW` elements clears it.
-pub(super) fn next_sparse_pid(
+pub(crate) fn next_sparse_pid(
     current: Option<(Instant, i64)>,
     app_pid: i64,
     springboard_front: bool,

@@ -806,6 +806,26 @@ impl Daemon {
                 }
                 _ => unreachable!("lane"),
             },
+            Lane::Ax => {
+                if let Some(resp) =
+                    Box::pin(self.handle_ax_lane(&req, &mut queued_at, received_gen, &mut ctx, admission)).await
+                {
+                    return resp;
+                }
+            }
+            Lane::Hid => {
+                let needs_sync_device = matches!(
+                    admission.sensitive_gate(&req, self.cfg.guard_sensitive),
+                    ictl_tasks::SensitiveGate::CheckCoordinates(_)
+                ) || (admission.actor().is_some_and(|t| t.scoped())
+                    && matches!(ictl_tasks::scope_check(&req), Some(ictl_tasks::Check::Foreground)));
+                if !needs_sync_device
+                    && let Some(resp) =
+                        Box::pin(self.handle_hid_lane(&req, &mut queued_at, received_gen, &mut ctx, admission)).await
+                {
+                    return resp;
+                }
+            }
             Lane::Device => {}
         }
 
@@ -825,8 +845,57 @@ impl Daemon {
             let last = *self.last_action.lock().unwrap_or_else(|p| p.into_inner());
             last.is_some_and(|t| t.elapsed() < quiet_before(&req))
         };
+        let (need_hid_lane, need_ax_lane) = device_lane_session_locks(&req);
         let mut approved_sensitive: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>> = None;
-        let (response, mut g_guard, invalidates, observation) = loop {
+        let (response, mut g_guard, invalidates, observation, _device_ax, _device_hid) = loop {
+            let _device_hid = if !background && need_hid_lane {
+                Some(
+                    match self
+                        .lock_admitted(
+                            &self.hid_lane,
+                            &req,
+                            admission.queue_check(),
+                            &mut queued_at,
+                            &mut ctx.gone,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    },
+                )
+            } else {
+                None
+            };
+            let _device_ax = if !background && need_ax_lane {
+                Some(
+                    match self
+                        .lock_admitted(
+                            &self.ax_lane,
+                            &req,
+                            admission.queue_check(),
+                            &mut queued_at,
+                            &mut ctx.gone,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    },
+                )
+            } else if background && need_ax_lane {
+                if acting() {
+                    return gave_way();
+                }
+                match self.ax_lane.try_lock() {
+                    Ok(g) if self.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 => Some(g),
+                    _ => return gave_way(),
+                }
+            } else {
+                None
+            };
             let mut g_guard = if background {
                 if acting() {
                     return gave_way();
@@ -876,6 +945,8 @@ impl Daemon {
                             Some(permit) => DispatchSensitive::Cleared(permit),
                             None => {
                                 drop(g_guard);
+                                drop(_device_ax);
+                                drop(_device_hid);
                                 let approved = match pending
                                     .confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
                                     .await
@@ -998,6 +1069,8 @@ impl Daemon {
                     g.cache.acted_at = saved_acted_at;
                     g.cache.elements = None;
                     drop(g_guard);
+                    drop(_device_ax);
+                    drop(_device_hid);
                     let ictl_tasks::SensitiveGate::CheckNamedElement(pending) =
                         admission.sensitive_gate(&req, self.cfg.guard_sensitive)
                     else {
@@ -1021,7 +1094,7 @@ impl Daemon {
                 }
                 r
             };
-            break (response, g_guard, invalidates, observation);
+            break (response, g_guard, invalidates, observation, _device_ax, _device_hid);
         };
         let g = &mut *g_guard;
         self.maybe_block_identity(g).await;
@@ -1037,7 +1110,488 @@ impl Daemon {
             t.observed();
         }
         self.publish(g);
+        drop(g_guard);
+        drop(_device_ax);
+        drop(_device_hid);
         response
+    }
+
+    /// Executes AX observation requests (`ListElements`, `AlertCheck`, `WaitFor`, `WaitForDisappearance`) on
+    /// `self.ax_lane` so slow native `remoteAXService` walks release `self.inner` and never HoL-block `Lane::Hid`.
+    /// Returns `None` when the request must fall back to the synchronized `Lane::Device` path (for example, WDA or
+    /// unlocking a locked phone before reading).
+    async fn handle_ax_lane(
+        &self,
+        req: &Request,
+        queued_at: &mut Instant,
+        received_gen: u64,
+        ctx: &mut CallCtx,
+        admission: &ictl_tasks::TaskPermit,
+    ) -> Option<Response> {
+        let background =
+            ctx.background && matches!(req, Request::AlertCheck | Request::ListElements { keep_locked: true, .. });
+        let acting = || {
+            let last = *self.last_action.lock().unwrap_or_else(|p| p.into_inner());
+            last.is_some_and(|t| t.elapsed() < quiet_before(req))
+        };
+
+        let _ax_guard = if background {
+            if acting() {
+                return Some(gave_way());
+            }
+            match self.ax_lane.try_lock() {
+                Ok(g) if self.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 => g,
+                _ => return Some(gave_way()),
+            }
+        } else {
+            match self.lock_admitted(&self.ax_lane, req, admission.queue_check(), queued_at, &mut ctx.gone, true).await
+            {
+                Ok(g) => g,
+                Err(r) => return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+            }
+        };
+
+        let work = async {
+            let mut g_guard = if background {
+                if acting() {
+                    return Some(gave_way());
+                }
+                match self.inner.try_lock() {
+                    Ok(g) if self.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 => g,
+                    _ => return Some(gave_way()),
+                }
+            } else {
+                match self
+                    .lock_admitted(&self.inner, req, admission.queue_check(), queued_at, &mut ctx.gone, true)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(r) => return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+                }
+            };
+            let g = &mut *g_guard;
+            self.maybe_block_identity(g).await;
+            if let Err(r) = admit(req, *queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
+                return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
+            }
+            if let Err(r) = self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref()) {
+                return Some(r);
+            }
+            let observation = ictl_tasks::observes(req).then(|| self.gate.generation());
+            if let Err(e) = self.gate.check_open() {
+                return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+            }
+            if !matches!(self.route(g), Route::Native) {
+                // WDA / HID-only / Unavailable stay on the synchronized `Lane::Device` path.
+                return None;
+            }
+            let finish_observation = |g: &Inner, resp: &Response| {
+                if observation.is_some_and(|generation| generation == self.gate.generation())
+                    && g.conn.device().is_some()
+                    && !self.usb_route_invalidated(g)
+                    && !matches!(resp, Response::Error { .. })
+                    && let Some(t) = admission.actor()
+                {
+                    t.observed();
+                }
+            };
+            let ensure_unlocked_without_hid = async |g: &mut Inner| -> Result<bool, Response> {
+                let now = Instant::now();
+                if crate::tools::unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, now) {
+                    return Ok(true);
+                }
+                let settling =
+                    g.dev.last_lock.is_some_and(|t| now.saturating_duration_since(t) < crate::tools::LOCK_SETTLE);
+                if !settling && let Some(device) = g.conn.device().cloned() {
+                    if matches!(device.passcode_locked().await, Ok(false)) {
+                        g.cache.unlocked_at = Some(Instant::now());
+                        return Ok(true);
+                    }
+                    g.cache.unlocked_at = None;
+                }
+                Ok(false)
+            };
+
+            match req {
+                Request::ListElements { filter, limit, max_age_ms, keep_locked } => {
+                    if *keep_locked {
+                        match self.native_locked(g).await {
+                            Ok(true) => {
+                                g.cache.unlocked_at = None;
+                                let resp = Response::error(ictl_l10n::tr!(
+                                    "手机锁着：只看不操作时不会替你解锁",
+                                    "The phone is locked: it isn't unlocked for someone who only watches"
+                                ))
+                                .with_device(response_device(g));
+                                self.publish(g);
+                                return Some(resp);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                let resp = e.response().with_device(response_device(g));
+                                self.publish(g);
+                                return Some(resp);
+                            }
+                        }
+                    } else if let Ok(false) = ensure_unlocked_without_hid(g).await {
+                        // Phone may be locked: fall back to synchronized `Lane::Device` (canonical `hid -> ax -> inner`).
+                        return None;
+                    }
+                    let max_age = Duration::from_millis(*max_age_ms);
+                    if !max_age.is_zero()
+                        && let Some((t, cached)) = &g.cache.elements
+                        && t.elapsed() <= max_age
+                    {
+                        let cached = cached.clone();
+                        g.cache.seen.saw_tree(&cached);
+                        let (text, data) = self.format_list_elements(g, &cached, filter, *limit);
+                        let resp = Response::text_data(text, crate::protocol::Outcome::default(), Some(data))
+                            .with_device(response_device(g));
+                        finish_observation(g, &resp);
+                        self.publish(g);
+                        return Some(resp);
+                    }
+                    let resp_dev = response_device(g);
+                    let pass = match self.gate.admit(None) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+                        }
+                    };
+                    let read_started = Instant::now();
+                    let checkout = self.checkout_native_ax_read(g).await;
+                    let res = match checkout {
+                        Some((session, ax_wait, walk_budget, reused, known_empty, sb_pid, sb_app)) => {
+                            // Release `self.inner` while the slow `remoteAXService` walk runs!
+                            drop(g_guard);
+                            let read_res = ictl_device::ax::read_screen_on_session(
+                                &session,
+                                ax_wait,
+                                walk_budget,
+                                reused,
+                                known_empty,
+                                sb_pid,
+                                sb_app,
+                                true,
+                            )
+                            .await;
+                            g_guard = self.inner.lock().await;
+                            let g = &mut *g_guard;
+                            if !pass.current() {
+                                return Some(
+                                    Response::error(connection_changed())
+                                        .with_failure(Delivery::NotSent, FailureStage::Preflight),
+                                );
+                            }
+                            match read_res {
+                                Ok(off) if !off.needs_reconnect => {
+                                    self.commit_offlock_list_elements(
+                                        g,
+                                        &session,
+                                        off,
+                                        read_started,
+                                        pass.same_lease(),
+                                        filter,
+                                        *limit,
+                                    )
+                                    .await
+                                }
+                                _ => {
+                                    if let Some(t) = g.session.tunnel.as_mut()
+                                        && let Some(s) = t.take_ax_if_same(&session)
+                                    {
+                                        s.close().await;
+                                    }
+                                    self.list_elements(g, filter, *limit, Duration::ZERO, *keep_locked).await
+                                }
+                            }
+                        }
+                        None => self.list_elements(g, filter, *limit, max_age, *keep_locked).await,
+                    };
+                    let g = &mut *g_guard;
+                    self.maybe_block_identity(g).await;
+                    let resp = match res {
+                        Ok((text, data)) => Response::text_data(text, crate::protocol::Outcome::default(), Some(data)),
+                        Err(e) => e.response(),
+                    }
+                    .with_device(resp_dev);
+                    finish_observation(g, &resp);
+                    self.publish(g);
+                    drop(g_guard);
+                    drop(pass);
+                    Some(resp)
+                }
+                Request::AlertCheck => {
+                    let resp_dev = response_device(g);
+                    let pass = match self.gate.admit(None) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+                        }
+                    };
+                    let checkout = self.checkout_native_ax_read(g).await;
+                    let res = match checkout {
+                        Some((session, ax_wait, walk_budget, reused, _known_empty, sb_pid, sb_app)) => {
+                            drop(g_guard);
+                            let read_res = ictl_device::ax::read_alert_on_session(
+                                &session,
+                                ax_wait,
+                                walk_budget,
+                                reused,
+                                sb_pid,
+                                sb_app,
+                            )
+                            .await;
+                            g_guard = self.inner.lock().await;
+                            let g = &mut *g_guard;
+                            if !pass.current() {
+                                return Some(
+                                    Response::error(connection_changed())
+                                        .with_failure(Delivery::NotSent, FailureStage::Preflight),
+                                );
+                            }
+                            match read_res {
+                                Ok(off) if !off.needs_reconnect => self.commit_offlock_alert(g, &session, off).await,
+                                _ => {
+                                    if let Some(t) = g.session.tunnel.as_mut()
+                                        && let Some(s) = t.take_ax_if_same(&session)
+                                    {
+                                        s.close().await;
+                                    }
+                                    self.native_alert(g).await
+                                }
+                            }
+                        }
+                        None => self.native_alert(g).await,
+                    };
+                    let g = &mut *g_guard;
+                    self.maybe_block_identity(g).await;
+                    let resp = match res {
+                        Ok((text, alert)) => Response::text_data(
+                            text,
+                            crate::protocol::Outcome::default(),
+                            Some(crate::protocol::Data::Alert { text: alert }),
+                        ),
+                        Err(e) => e.response(),
+                    }
+                    .with_device(resp_dev);
+                    finish_observation(g, &resp);
+                    self.publish(g);
+                    drop(g_guard);
+                    drop(pass);
+                    Some(resp)
+                }
+                Request::WaitFor { text, timeout_ms, selector }
+                | Request::WaitForDisappearance { text, timeout_ms, selector } => {
+                    if let Ok(false) = ensure_unlocked_without_hid(g).await {
+                        return None;
+                    }
+                    let disappeared = matches!(req, Request::WaitForDisappearance { .. });
+                    let resp_dev = response_device(g);
+                    let pass = match self.gate.admit(None) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+                        }
+                    };
+                    drop(g_guard);
+                    let mut caller_cancelled = false;
+                    let mut may_continue = || {
+                        if caller_cancelled {
+                            return false;
+                        }
+                        if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+                            caller_cancelled = true;
+                            ctx.gone = None;
+                            return false;
+                        }
+                        matches!(self.tasks.still(admission.queue_check(), req), ictl_tasks::Still::Admitted)
+                    };
+                    let res = self
+                        .wait_for_native_offlock(
+                            &pass,
+                            text,
+                            selector,
+                            Duration::from_millis(*timeout_ms),
+                            disappeared,
+                            &mut may_continue,
+                        )
+                        .await;
+                    let mut g_guard = self.inner.lock().await;
+                    let g = &mut *g_guard;
+                    self.maybe_block_identity(g).await;
+                    let resp = res
+                        .map(|t| Response::text_data(t, crate::protocol::Outcome::default(), None))
+                        .unwrap_or_else(crate::error::Error::response)
+                        .with_device(resp_dev);
+                    finish_observation(g, &resp);
+                    self.publish(g);
+                    drop(g_guard);
+                    drop(pass);
+                    Some(resp)
+                }
+                _ => None,
+            }
+        };
+
+        if background {
+            let action = self.give_way.notified();
+            tokio::pin!(action);
+            action.as_mut().enable();
+            if self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return Some(gave_way());
+            }
+            tokio::select! {
+                r = BACKGROUND.scope(true, Box::pin(work)) => r,
+                () = action => Some(gave_way()),
+            }
+        } else {
+            Box::pin(work).await
+        }
+    }
+
+    /// Executes HID pointer/keyboard gestures (`Tap`, `TapSequence`, `LongPress`, `Swipe`, `Touch`, `Keys`) on
+    /// `self.hid_lane`, releasing `self.inner` during off-lock HID execution so concurrent `Lane::Ax` walks never
+    /// HoL-block input (and vice versa). Returns `None` when WDA or a locked device needs the synchronized fallback.
+    async fn handle_hid_lane(
+        &self,
+        req: &Request,
+        queued_at: &mut Instant,
+        received_gen: u64,
+        ctx: &mut CallCtx,
+        admission: &ictl_tasks::TaskPermit,
+    ) -> Option<Response> {
+        let _hid_guard = match self
+            .lock_admitted(&self.hid_lane, req, admission.queue_check(), queued_at, &mut ctx.gone, true)
+            .await
+        {
+            Ok(g) => g,
+            Err(r) => return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+        };
+        let mut g_guard =
+            match self.lock_admitted(&self.inner, req, admission.queue_check(), queued_at, &mut ctx.gone, true).await {
+                Ok(g) => g,
+                Err(r) => return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+            };
+        let g = &mut *g_guard;
+        self.maybe_block_identity(g).await;
+        if let Err(r) = admit(req, *queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
+            return Some(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if let Err(r) = self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref()) {
+            return Some(r);
+        }
+        if let Err(e) = self.gate.check_open() {
+            return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        let resp_dev = response_device(g);
+        let prepared = self.prepare_offlock_hid(g, req, ctx.expect_view.as_deref(), ctx.watched).await;
+        let (handle, action, rotation, mut success_text, is_touch_up, is_touch_down, post_swipe_vertical) =
+            match prepared {
+                crate::tools::PreparedHidOp::Immediate(resp) => {
+                    self.maybe_block_identity(g).await;
+                    self.publish(g);
+                    return Some(resp.with_device(resp_dev));
+                }
+                crate::tools::PreparedHidOp::FallbackSync => return None,
+                crate::tools::PreparedHidOp::Ready {
+                    handle,
+                    action,
+                    rotation,
+                    success_text,
+                    is_touch_up,
+                    is_touch_down,
+                    post_swipe_vertical,
+                } => (handle, action, rotation, success_text, is_touch_up, is_touch_down, post_swipe_vertical),
+            };
+        let pass = match self.gate.admit(None) {
+            Ok(p) => p,
+            Err(e) => return Some(Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight)),
+        };
+        // Mark action state before releasing `self.inner` so any concurrent in-flight AX walk sees `acted_at`
+        // and refuses to write stale pre-action elements into `g.cache.elements`.
+        g.cache.before_action = g.cache.seen.take_fresh();
+        g.cache.repeats.start(req);
+        g.cache.acted_at = Some(Instant::now());
+        g.cache.swiped_tree = None;
+        g.cache.swiped_snap = None;
+        g.cache.screenshot = None;
+        g.cache.typing_into = None;
+        g.cache.elements = None;
+        #[cfg(test)]
+        let test_hook = self.test_hid_lane.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // Release `self.inner` while executing the HID gesture!
+        drop(g_guard);
+
+        let exec_res = action
+            .execute(
+                handle,
+                rotation,
+                #[cfg(test)]
+                test_hook,
+            )
+            .await;
+
+        let mut g_guard = self.inner.lock().await;
+        let g = &mut *g_guard;
+        g.session.hid.used = Some(Instant::now());
+        let resp = match exec_res {
+            Ok(()) => {
+                if is_touch_up {
+                    g.session.hid.touch_rotation = None;
+                }
+                g.cache.seen = Default::default();
+                g.cache.screenshot = None;
+                g.cache.elements = None;
+                self.record_action();
+                self.maybe_block_identity(g).await;
+                self.publish(g);
+                drop(g_guard);
+                if let Some(vertical) = post_swipe_vertical {
+                    // Drop `hid_lane` BEFORE acquiring `ax_lane` for post-swipe inertial scroll check.
+                    drop(_hid_guard);
+                    let _ax_guard = self.ax_lane.lock().await;
+                    if pass.current() {
+                        let mut g_guard = self.inner.lock().await;
+                        let g = &mut *g_guard;
+                        let (note, snap) = Box::pin(self.native_scrolled(g, vertical)).await;
+                        g.cache.swiped_snap = snap.map(|(s, still)| crate::core::Swiped::now(s, still));
+                        self.publish(g);
+                        success_text.push_str(&note);
+                    }
+                    drop(pass);
+                    return Some(
+                        Response::text_with(success_text, crate::protocol::Outcome::default()).with_device(resp_dev),
+                    );
+                }
+                Response::text_with(success_text, crate::protocol::Outcome::default()).with_device(resp_dev)
+            }
+            Err(e @ DeviceError::InvalidInput(_)) => {
+                if is_touch_down {
+                    g.session.hid.touch_rotation = None;
+                }
+                self.maybe_block_identity(g).await;
+                self.publish(g);
+                drop(g_guard);
+                Response::error(e.to_string())
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight)
+                    .with_device(resp_dev)
+            }
+            Err(e) => {
+                g.session.hid.touch_rotation = None;
+                if pass.current() {
+                    self.drop_tunnel(g).await;
+                }
+                self.maybe_block_identity(g).await;
+                self.publish(g);
+                drop(g_guard);
+                Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))
+                    .with_failure(Delivery::Unknown, FailureStage::Send)
+                    .with_device(resp_dev)
+            }
+        };
+        drop(pass);
+        Some(resp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1235,6 +1789,10 @@ pub(super) enum Lane {
     Doctor,
     /// lockdown services of their own (crash reports, uninstalling), without the device lock
     Apart,
+    /// native accessibility observation lane (`ax_lane`), releasing `inner` during slow tree walks
+    Ax,
+    /// HID pointer and keyboard input lane (`hid_lane`), releasing `inner` during off-lock HID gestures
+    Hid,
     /// the device lock
     Device,
     /// tasks: the streams are served by the connection (`lib::serve_conn`), the rest before any lane
@@ -1264,30 +1822,30 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::TaskConfirm { .. }
         | Request::TaskNote { .. }
         | Request::TaskFinish { .. } => Lane::Task,
+        Request::ListElements { .. }
+        | Request::AlertCheck
+        | Request::WaitFor { .. }
+        | Request::WaitForDisappearance { .. } => Lane::Ax,
+        Request::Tap { .. }
+        | Request::TapSequence { .. }
+        | Request::LongPress { .. }
+        | Request::Swipe { .. }
+        | Request::Touch { .. }
+        | Request::Keys { .. } => Lane::Hid,
         Request::Status
         | Request::ScreenStream
         | Request::MjpegStream
         | Request::Screenshot { .. }
-        | Request::ListElements { .. }
-        | Request::Tap { .. }
-        | Request::TapSequence { .. }
         | Request::ScrollCollect(_)
         | Request::TapElement { .. }
-        | Request::LongPress { .. }
-        | Request::Swipe { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         | Request::PressButton { .. }
-        | Request::Touch { .. }
-        | Request::Keys { .. }
         | Request::ListApps { .. }
         | Request::LaunchApp { .. }
         | Request::TerminateApp { .. }
         | Request::OpenUrl { .. }
         | Request::Settle { .. }
-        | Request::AlertCheck
-        | Request::WaitFor { .. }
-        | Request::WaitForDisappearance { .. }
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }
         | Request::ListDevices { .. }
@@ -1302,9 +1860,27 @@ pub(super) fn lane(req: &Request) -> Lane {
     }
 }
 
+/// Which session lane mutexes a request running on `Lane::Device` must hold (in canonical `hid_lane -> ax_lane`
+/// order) before locking `Inner` so compound operations never race with off-lock `Lane::Hid` or `Lane::Ax` work.
+fn device_lane_session_locks(req: &Request) -> (bool, bool) {
+    match req {
+        Request::ListDevices { .. }
+        | Request::WifiList
+        | Request::Wifi { .. }
+        | Request::ListApps { .. }
+        | Request::AppLogs { .. }
+        | Request::UnlockReset
+        | Request::UnlockResetDevice { .. }
+        | Request::ScreenStream
+        | Request::MjpegStream => (false, false),
+        Request::Status => (false, true),
+        _ => (true, true),
+    }
+}
+
 /// These requests reach the endpoint check under Inner before they execute.
 pub(crate) fn checks_endpoint(req: &Request) -> bool {
-    matches!(lane(req), Lane::Device)
+    matches!(lane(req), Lane::Device | Lane::Ax | Lane::Hid)
         && !matches!(
             req,
             Request::UnlockReset | Request::UnlockResetDevice { .. } | Request::ScreenStream | Request::MjpegStream
@@ -1675,4 +2251,323 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod split_lane_tests {
+    use super::*;
+    use crate::core::tests::test_daemon;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn setup_native_daemon(
+        name: &str,
+        hold_ax_walks: bool,
+    ) -> (crate::core::tests::TestDaemon, tokio::io::DuplexStream, ictl_device::ax::TestSlowAxController) {
+        let d = test_daemon(name);
+        let ep = Endpoint { udid: "PHONE-SPLIT".into(), device_id: 42, link: Link::Usb, network_address: None };
+        let (tunnel, peer, ctl) = ictl_device::ax::test_slow_ax_tunnel(700, "TargetBtn", hold_ax_walks).await;
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
+            g.conn.info = Some(DeviceInfo {
+                udid: ep.udid.clone(),
+                name: "SplitPhone".into(),
+                product_type: "iPhone17,1".into(),
+                product_version: "27.3".into(),
+            });
+            g.conn.state = DeviceState::Ready;
+            g.cache.unlocked_at = Some(Instant::now());
+            g.session.tunnel = Some(tunnel);
+        }
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(|| Some(Rotation::Portrait)));
+        (d, peer, ctl)
+    }
+
+    /// Slow native AX `ListElements` on `Lane::Ax` must NEVER HoL-block concurrent HID gestures (`Tap`, `Swipe`,
+    /// `LongPress`, `Keys`) on `Lane::Hid`, and when the pre-tap AX walk later finishes it must NOT overwrite
+    /// `g.cache.elements` with stale pre-action data.
+    #[tokio::test]
+    async fn slow_ax_walk_does_not_hol_block_hid_gestures_and_skips_stale_cache_overwrite() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, _peer, ctl) = setup_native_daemon("split-ax-blocks-not-hid", true).await;
+                let hid_calls = Arc::new(AtomicUsize::new(0));
+                let hid_calls_hook = hid_calls.clone();
+                *d.test_hid_lane.lock().unwrap() = Some(Arc::new(move |_op| {
+                    hid_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                }));
+
+                let ax_in = ctl.entered_walk.notified();
+                tokio::pin!(ax_in);
+                ax_in.as_mut().enable();
+                let d_ax = d.clone();
+                let ax_task = tokio::task::spawn_local(async move {
+                    d_ax.handle(
+                        Request::ListElements { filter: String::new(), limit: 100, max_age_ms: 0, keep_locked: false },
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    )
+                    .await
+                });
+
+                // Wait until the AX walk has released `inner` and parked inside `remoteAXService` `ATTRIBUTES`.
+                tokio::time::timeout(Duration::from_secs(2), ax_in)
+                    .await
+                    .expect("AX walk must enter off-lock ATTRIBUTES");
+                assert!(!ax_task.is_finished(), "AX walk must still be blocked");
+
+                // Run Tap, Swipe, LongPress, and Keys concurrently while AX is blocked.
+                let t0 = Instant::now();
+                let hid_reqs = vec![
+                    Request::Tap { x: 100.0, y: 200.0, count: 1 },
+                    Request::Swipe { from: (200.0, 600.0), to: (200.0, 200.0), seconds: 0.2, hold: 0.0 },
+                    Request::LongPress { x: 150.0, y: 300.0, seconds: 0.5 },
+                    Request::Keys { keys: vec![crate::protocol::KeyChord { key: 4, modifiers: vec![] }] },
+                ];
+                for req in hid_reqs {
+                    let resp = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        d.handle(
+                            req,
+                            Instant::now(),
+                            CallCtx { expect_udid: Some("PHONE-SPLIT".into()), watched: true, ..Default::default() },
+                        ),
+                    )
+                    .await
+                    .expect("HID gesture must not be HoL-blocked by slow AX walk");
+                    assert!(matches!(resp, Response::Text { .. }), "HID gesture must succeed: {resp:?}");
+                }
+                assert!(t0.elapsed() < Duration::from_millis(300), "all 4 HID ops took {:?}", t0.elapsed());
+                assert_eq!(hid_calls.load(Ordering::SeqCst), 4);
+                assert!(!ax_task.is_finished(), "AX walk must still be blocked after all HID ops finished");
+
+                // Now release the AX walk; it must return its elements without polluting `g.cache.elements`.
+                ctl.set_hold_walks(false);
+                let ax_resp = tokio::time::timeout(Duration::from_secs(2), ax_task).await.unwrap().unwrap();
+                assert!(
+                    matches!(ax_resp, Response::Text { ref text, .. } if text.contains("TargetBtn")),
+                    "AX walk must still return its result cleanly: {ax_resp:?}"
+                );
+                let g = d.inner.lock().await;
+                assert!(
+                    g.cache.elements.is_none(),
+                    "stale pre-tap AX read finishing after concurrent HID tap must NOT overwrite g.cache.elements"
+                );
+            })
+            .await;
+    }
+
+    /// A slow HID gesture (`LongPress`) running off-lock on `Lane::Hid` must NEVER HoL-block concurrent AX reads
+    /// (`ListElements`, `AlertCheck`) on `Lane::Ax`.
+    #[tokio::test]
+    async fn slow_hid_gesture_does_not_hol_block_ax_reads() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, _peer, _ctl) = setup_native_daemon("split-hid-blocks-not-ax", false).await;
+                let hid_entered = Arc::new(tokio::sync::Notify::new());
+                let hid_release = Arc::new(tokio::sync::Notify::new());
+                let hid_entered_hook = hid_entered.clone();
+                let hid_release_hook = hid_release.clone();
+                *d.test_hid_lane.lock().unwrap() = Some(Arc::new(move |_op| {
+                    let entered = hid_entered_hook.clone();
+                    let release = hid_release_hook.clone();
+                    Box::pin(async move {
+                        let wait = release.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        entered.notify_waiters();
+                        wait.await;
+                        Ok(())
+                    })
+                }));
+
+                let hid_in = hid_entered.notified();
+                tokio::pin!(hid_in);
+                hid_in.as_mut().enable();
+                let d_hid = d.clone();
+                let hid_task = tokio::task::spawn_local(async move {
+                    d_hid
+                        .handle(
+                            Request::LongPress { x: 100.0, y: 200.0, seconds: 2.0 },
+                            Instant::now(),
+                            CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                        )
+                        .await
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), hid_in)
+                    .await
+                    .expect("HID LongPress must enter off-lock execution");
+                assert!(!hid_task.is_finished());
+
+                let t0 = Instant::now();
+                let els_resp = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    d.handle(
+                        Request::ListElements { filter: String::new(), limit: 100, max_age_ms: 0, keep_locked: false },
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("ListElements must not be HoL-blocked by slow HID LongPress");
+                assert!(
+                    matches!(els_resp, Response::Text { ref text, .. } if text.contains("TargetBtn")),
+                    "ListElements must succeed while HID is busy: {els_resp:?}"
+                );
+
+                let alert_resp = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    d.handle(
+                        Request::AlertCheck,
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("AlertCheck must not be HoL-blocked by slow HID LongPress");
+                assert!(matches!(alert_resp, Response::Text { .. }), "AlertCheck must succeed: {alert_resp:?}");
+                assert!(t0.elapsed() < Duration::from_millis(500), "concurrent AX reads took {:?}", t0.elapsed());
+                assert!(!hid_task.is_finished(), "HID LongPress must still be paused");
+
+                hid_release.notify_waiters();
+                let hid_resp = tokio::time::timeout(Duration::from_secs(2), hid_task).await.unwrap().unwrap();
+                assert!(matches!(hid_resp, Response::Text { .. }), "HID LongPress must finish cleanly: {hid_resp:?}");
+            })
+            .await;
+    }
+
+    /// `SelectDevice` (`SelectLock` + `Gate::close_guard` + `Gate::drain`) must reject new `Lane::Ax` / `Lane::Hid`
+    /// work immediately with `switching()` and wait for BOTH in-flight `Lane::Ax` and `Lane::Hid` passes to drain.
+    #[tokio::test]
+    async fn select_gate_drains_both_in_flight_ax_and_hid_lanes_and_rejects_new_work() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, _peer, ctl) = setup_native_daemon("split-select-drain", true).await;
+                let hid_entered = Arc::new(tokio::sync::Notify::new());
+                let hid_release = Arc::new(tokio::sync::Notify::new());
+                let hid_entered_hook = hid_entered.clone();
+                let hid_release_hook = hid_release.clone();
+                *d.test_hid_lane.lock().unwrap() = Some(Arc::new(move |_op| {
+                    let entered = hid_entered_hook.clone();
+                    let release = hid_release_hook.clone();
+                    Box::pin(async move {
+                        let wait = release.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        entered.notify_waiters();
+                        wait.await;
+                        Ok(())
+                    })
+                }));
+
+                // Enable BOTH entered waiters before spawning so neither concurrent notification can be missed.
+                let ax_in = ctl.entered_walk.notified();
+                tokio::pin!(ax_in);
+                ax_in.as_mut().enable();
+                let hid_in = hid_entered.notified();
+                tokio::pin!(hid_in);
+                hid_in.as_mut().enable();
+
+                // Start BOTH an AX walk and a HID swipe simultaneously.
+                let d_ax = d.clone();
+                let ax_task = tokio::task::spawn_local(async move {
+                    d_ax.handle(
+                        Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false },
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    )
+                    .await
+                });
+                let d_hid = d.clone();
+                let hid_task = tokio::task::spawn_local(async move {
+                    d_hid
+                        .handle(
+                            Request::Swipe { from: (100.0, 500.0), to: (100.0, 200.0), seconds: 0.3, hold: 0.0 },
+                            Instant::now(),
+                            CallCtx { expect_udid: Some("PHONE-SPLIT".into()), watched: true, ..Default::default() },
+                        )
+                        .await
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(ax_in, hid_in);
+                })
+                .await
+                .expect("both AX and HID lanes must enter off-lock execution");
+                assert_eq!(d.gate.in_progress(), 2, "both AX and HID passes must be registered on Gate");
+
+                // Acquire SelectLock -> inner -> close_guard -> release_inner (exact drain_old sequence!).
+                let select_guard = d.lock_select_inner().await;
+                let switch_guard = d.gate.close_guard().expect("no long work running");
+                let _latch = select_guard.release_inner();
+
+                // While closed, draining must wait on both passes (cannot finish yet).
+                assert_eq!(d.gate.drain(Duration::from_millis(60)).await, Err(2));
+
+                // Release AX only -> gate still waits on in-flight HID pass!
+                ctl.set_hold_walks(false);
+                let _ = tokio::time::timeout(Duration::from_secs(2), ax_task).await.unwrap().unwrap();
+                assert_eq!(d.gate.drain(Duration::from_millis(60)).await, Err(1));
+
+                // Any NEW AX request (now that ax_lane is free!) must be rejected immediately with `switching()`.
+                let rejected_ax = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    d.handle(
+                        Request::AlertCheck,
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("new AX request must fail fast while switching");
+                assert!(
+                    matches!(rejected_ax, Response::Error { ref message, .. } if message == &crate::admission::switching()),
+                    "expected switching() refusal for new AX request, got {rejected_ax:?}"
+                );
+
+                // Release HID -> drain completes cleanly with 0 in-flight passes!
+                hid_release.notify_waiters();
+                let _ = tokio::time::timeout(Duration::from_secs(2), hid_task).await.unwrap().unwrap();
+                assert_eq!(d.gate.drain(Duration::from_secs(1)).await, Ok(()));
+
+                // Any NEW HID request while switch_guard is still held is also rejected with `switching()`.
+                let rejected_hid = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    d.handle(
+                        Request::Tap { x: 50.0, y: 50.0, count: 1 },
+                        Instant::now(),
+                        CallCtx { expect_udid: Some("PHONE-SPLIT".into()), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("new HID request must fail fast while switching");
+                assert!(
+                    matches!(rejected_hid, Response::Error { ref message, .. } if message == &crate::admission::switching()),
+                    "expected switching() refusal for new HID request, got {rejected_hid:?}"
+                );
+
+                drop(switch_guard);
+            })
+            .await;
+    }
+
+    #[test]
+    fn split_lanes_preserve_endpoint_checks() {
+        assert!(checks_endpoint(&Request::ListElements {
+            filter: String::new(),
+            limit: 10,
+            max_age_ms: 0,
+            keep_locked: false,
+        }));
+        assert!(checks_endpoint(&Request::AlertCheck));
+        assert!(checks_endpoint(&Request::Tap { x: 1.0, y: 2.0, count: 1 }));
+        assert!(checks_endpoint(&Request::Swipe { from: (0.0, 0.0), to: (10.0, 10.0), seconds: 0.2, hold: 0.0 }));
+        assert!(checks_endpoint(&Request::LongPress { x: 1.0, y: 2.0, seconds: 0.5 }));
+        assert!(checks_endpoint(&Request::Keys { keys: vec![] }));
+    }
 }

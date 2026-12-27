@@ -9,7 +9,7 @@ mod tests;
 
 use super::scroll;
 
-pub(crate) use gesture::Stroke;
+pub(crate) use gesture::{PreparedHidOp, Stroke};
 pub(in crate::tools) use search::KNOWN_READ_MAX;
 pub(crate) use search::{TapResult, TapSensitive, TapTarget};
 #[cfg(test)]

@@ -221,7 +221,7 @@ fn needs_full_bitrate_upgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
         return true;
     }
     let _ = d;
-    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
+    g.session.tunnel.as_ref().and_then(Tunnel::hid_max_bitrate).is_some_and(|r| r < full)
 }
 
 /// Closes the lower-bitrate HID session so remaining normal viewers reopen the screen media stream at full bitrate.
@@ -635,7 +635,7 @@ impl Daemon {
             );
         }
         let rate = if low_bandwidth { ictl_device::LOW_BANDWIDTH_BITRATE } else { video_bitrate(g) };
-        if g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
+        if g.session.tunnel.as_ref().and_then(Tunnel::hid_max_bitrate).is_some_and(|r| r != rate) {
             close_hid(g).await;
             tracing::info!(
                 "{}",
