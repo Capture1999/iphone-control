@@ -109,6 +109,27 @@ impl Daemon {
         ))
     }
 
+    /// Element on top at screen point `(x, y)`: uses native Type-6 `HIT_TEST` (no full tree walk) on iOS 27+,
+    /// or falls back to bounding-box hit lookup on the WDA tree.
+    pub(crate) async fn element_at(
+        &self,
+        g: &mut Inner,
+        x: f64,
+        y: f64,
+    ) -> crate::error::Result<(String, crate::protocol::Data)> {
+        self.ensure_unlocked(g).await?;
+        let hit = match self.route(g) {
+            Route::Native => self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e)),
+            Route::Wda { client: w, .. } => {
+                let tree = w.tree().await?;
+                elements::elements_at(&tree, x, y).into_iter().next().map(hit_from_ui)
+            }
+            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+        };
+        let text = format_element_at(x, y, hit.as_ref());
+        Ok((text, crate::protocol::Data::Element { element: hit.map(Box::new) }))
+    }
+
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
     pub(super) fn snapshot_note(&self, g: &mut Inner, tree: &Tree) -> String {
         let wda_note = match self.route(g) {
@@ -786,6 +807,113 @@ pub(super) fn repeat_text(n: u32) -> String {
         ";这已经是连续第 {n} 次原样做这个操作、界面都没变:别再重复了,换个做法(截图看清目标在哪、换个位置或改用按名字点、先关掉挡住的东西),还不行就告诉用户卡在了哪一步",
         "; this exact action has now left the screen unchanged {n} times in a row: stop repeating it and try something else (look at a screenshot to find the target, tap elsewhere or by text, close whatever is in the way), or tell the user where it is stuck"
     )
+}
+
+/// Converts a raw native [`ictl_ax::Element`] returned by Type-6 `HIT_TEST` into structured [`crate::protocol::HitElementData`].
+pub(super) fn hit_from_ax(e: &ictl_ax::Element) -> crate::protocol::HitElementData {
+    let kind = ictl_ax::node::kind(e).to_owned();
+    let label = e.label.trim().to_owned();
+    let name = if e.identifier.is_empty() { label.clone() } else { e.identifier.trim().to_owned() };
+    let value = if e.value.is_empty() { e.placeholder.trim().to_owned() } else { e.value.trim().to_owned() };
+    let (x, y, width, height) = e.frame.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let shown_label = [&label, &name, &value].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
+    crate::protocol::HitElementData {
+        element: ElementData { kind, label: shown_label.chars().take(200).collect(), x, y, width, height },
+        name,
+        value,
+        pid: e.object.map(|o| o.pid),
+        object_id: e.object.map(|o| o.id),
+        traits: Some(e.traits),
+        enabled: Some(e.enabled),
+    }
+}
+
+/// Converts a WDA [`elements::Element`] hit into structured [`crate::protocol::HitElementData`].
+pub(super) fn hit_from_ui(e: &elements::Element) -> crate::protocol::HitElementData {
+    crate::protocol::HitElementData {
+        element: element_data(e),
+        name: e.name.clone(),
+        value: e.value.clone(),
+        pid: None,
+        object_id: None,
+        traits: None,
+        enabled: None,
+    }
+}
+
+/// Formats a human-readable one-line summary for [`Daemon::element_at`].
+pub(super) fn format_element_at(x: f64, y: f64, hit: Option<&crate::protocol::HitElementData>) -> String {
+    let Some(h) = hit else {
+        return ictl_l10n::trf!("({}, {}) 处没有找到元素", "No element found at ({}, {})", fmt_g(x), fmt_g(y));
+    };
+    let el = &h.element;
+    let mut parts = vec![el.kind.clone()];
+    if !el.label.is_empty() {
+        parts.push(format!("\"{}\"", el.label));
+    }
+    if !h.name.is_empty() && h.name != el.label {
+        parts.push(format!("id=\"{}\"", h.name));
+    }
+    if !h.value.is_empty() && h.value != el.label {
+        parts.push(format!("value=\"{}\"", h.value));
+    }
+    parts.push(format!("@({},{} {}x{})", fmt_g(el.x), fmt_g(el.y), fmt_g(el.width), fmt_g(el.height)));
+    if let Some(pid) = h.pid {
+        parts.push(format!("pid={pid}"));
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod element_at_tests {
+    use super::*;
+
+    #[test]
+    fn hit_from_ax_and_formatting_preserve_metadata_and_empty_case() {
+        let ax_el = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 88, id: 1234, is_app: false }),
+            xc_type: 9, // Button
+            label: "Wi-Fi".into(),
+            identifier: "WIFI_ROW".into(),
+            value: "Home".into(),
+            frame: Some((16.0, 120.0, 358.0, 44.0)),
+            traits: ictl_ax::tree::trait_bit::BUTTON,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let hit = hit_from_ax(&ax_el);
+        assert_eq!(hit.element.kind, "Button");
+        assert_eq!(hit.element.label, "Wi-Fi");
+        assert_eq!((hit.element.x, hit.element.y, hit.element.width, hit.element.height), (16.0, 120.0, 358.0, 44.0));
+        assert_eq!(hit.name, "WIFI_ROW");
+        assert_eq!(hit.value, "Home");
+        assert_eq!(hit.pid, Some(88));
+        assert_eq!(hit.object_id, Some(1234));
+        assert_eq!(hit.traits, Some(ictl_ax::tree::trait_bit::BUTTON));
+        assert_eq!(hit.enabled, Some(true));
+
+        let line = format_element_at(100.0, 140.0, Some(&hit));
+        assert!(line.contains("Button"), "{line}");
+        assert!(line.contains("\"Wi-Fi\""), "{line}");
+        assert!(line.contains("id=\"WIFI_ROW\""), "{line}");
+        assert!(line.contains("value=\"Home\""), "{line}");
+        assert!(line.contains("pid=88"), "{line}");
+
+        let empty = format_element_at(10.0, 20.0, None);
+        assert!(empty.contains("10") && empty.contains("20"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn element_at_rpc_rejects_non_finite_coordinates_before_locking() {
+        let d = crate::core::tests::test_daemon("element-at-nan");
+        for (x, y) in [(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            let resp = d
+                .handle(crate::protocol::Request::ElementAt { x, y }, Instant::now(), crate::core::CallCtx::default())
+                .await;
+            assert!(matches!(resp, Response::Error { .. }), "non-finite ({x}, {y}) must be rejected: {resp:?}");
+        }
+    }
 }
 
 /// An element as data: the text it shows (its label, else its name, else its value) and its box

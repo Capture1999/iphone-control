@@ -448,6 +448,7 @@ pub fn observes(req: &Request) -> bool {
         req,
         Request::Screenshot { .. }
             | Request::ListElements { .. }
+            | Request::ElementAt { .. }
             | Request::WaitFor { .. }
             | Request::WaitForDisappearance { .. }
     )
