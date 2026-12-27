@@ -17,6 +17,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 ### Fixes
 
 - The control page shows an iPad mini 6 the right way up and lets you touch it (#438).
+- Typing on an iPad no longer fails when iPadOS asks whether to allow the paste (#439).
 
 ## [0.5.5] - 2026-12-24
 
