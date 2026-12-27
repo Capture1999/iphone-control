@@ -200,6 +200,9 @@ impl Daemon {
                 g.dev.unlocked = Some(took);
                 g.cache.unlocked_at = Some(Instant::now());
                 g.cache.elements = None;
+                if let Some(t) = g.session.tunnel.as_ref() {
+                    t.invalidate_ax_push_cache();
+                }
                 g.cache.screenshot = None;
                 g.cache.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(

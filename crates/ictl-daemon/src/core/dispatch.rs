@@ -799,6 +799,9 @@ impl Daemon {
                     if pass.same_lease() && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
                         g.dev.invalidate_apps();
                         g.cache.reset();
+                        if let Some(t) = g.session.tunnel.as_ref() {
+                            t.invalidate_ax_push_cache();
+                        }
                     }
                     drop(g);
                     self.record_action();
@@ -955,6 +958,9 @@ impl Daemon {
                     g.cache.repeats.start(&req);
                     // 原生控制等界面稳定时，从这之后手机推来的树算起
                     g.cache.acted_at = Some(Instant::now());
+                    if let Some(t) = g.session.tunnel.as_ref() {
+                        t.invalidate_ax_push_cache();
+                    }
                     // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
                     // be found settled on the screen before the tap); a swipe sets it again as it ends
                     g.cache.swiped_tree = None;

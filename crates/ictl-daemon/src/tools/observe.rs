@@ -24,7 +24,17 @@ impl Daemon {
         }
         let tree = match self.route(g) {
             Route::Wda { client: w, .. } => w.tree().await?,
-            Route::Native => Box::pin(self.ax_tree(g, self.ax_wait())).await?,
+            Route::Native => {
+                if !max_age.is_zero()
+                    && self.cfg.ax_push_cache
+                    && let Some((tree, pushed_at)) = Box::pin(self.ax_pushed_tree(g, max_age)).await
+                {
+                    g.cache.elements = Some((pushed_at, tree.clone()));
+                    g.cache.seen.saw_tree(&tree);
+                    return Ok((tree, true));
+                }
+                Box::pin(self.ax_tree(g, self.ax_wait())).await?
+            }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
         g.cache.elements = Some((Instant::now(), tree.clone()));
@@ -590,6 +600,67 @@ mod wait_tests {
             seen.insert(note);
         }
         assert_eq!(seen.len(), 6, "each cutoff reason produces a distinct note");
+    }
+
+    #[tokio::test]
+    async fn ax_push_cache_serves_age_gated_reads_and_falls_back_on_zero_age_or_action_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::for_test(dir.path());
+        cfg.ax_push_cache = true;
+        let d = Daemon::new(cfg);
+
+        let ep = ictl_device::Endpoint {
+            udid: "00008130-PUSH-TEST".into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        let (tunnel, _peer, ctl) = ictl_device::ax::test_ax_push_tunnel(500, "WalkedButton", true).await;
+
+        let mut g = d.inner.lock().await;
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "TestPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.session.tunnel = Some(tunnel);
+
+        // 1. Unsolicited AdditionalData push satisfies an age-gated read without any ATTRIBUTES walk.
+        ctl.push_dump(500, Some("PushedButton"), "AXPTreeDumpTypeAdditionalData").await;
+        let (tree, from_cache) = d.tree_with_source(&mut g, Duration::from_secs(5)).await.unwrap();
+        assert!(from_cache, "L0 push hit must report from_cache = true");
+        assert!(tree.elements.iter().any(|e| e.label == "PushedButton"), "{:?}", tree.elements);
+        assert_eq!(ctl.attr_walk_count(), 0, "L0 push hit must avoid active ATTRIBUTES walk");
+
+        // 2. max_age == 0 bypasses both L1 elements cache and L0 push cache, running a fresh active WALK.
+        let (walked, from_cache) = d.tree_with_source(&mut g, Duration::ZERO).await.unwrap();
+        assert!(!from_cache);
+        assert!(walked.elements.iter().any(|e| e.label == "WalkedButton"), "{:?}", walked.elements);
+        assert!(ctl.attr_walk_count() >= 2, "max_age=0 must perform a full walk");
+        let walks_after_zero = ctl.attr_walk_count();
+
+        // 3. Simulating a mutating HID op clears L1 + L0 push cache and stamps acted_at -> next age-gated read walks.
+        g.cache.elements = None;
+        g.cache.acted_at = Some(Instant::now());
+        if let Some(t) = g.session.tunnel.as_ref() {
+            t.invalidate_ax_push_cache();
+        }
+        let (after_act, from_cache) = d.tree_with_source(&mut g, Duration::from_secs(5)).await.unwrap();
+        assert!(!from_cache);
+        assert!(after_act.elements.iter().any(|e| e.label == "WalkedButton"));
+        assert!(ctl.attr_walk_count() > walks_after_zero, "invalidated push cache must fall back to walk");
+        let walks_after_fallback = ctl.attr_walk_count();
+
+        // 4. A fresh post-action push after acted_at hits L0 again with zero additional walk queries.
+        g.cache.elements = None;
+        ctl.push_dump(500, Some("PostTapPush"), "AXPTreeDumpTypeAdditionalData").await;
+        let (post_tap, from_cache) = d.tree_with_source(&mut g, Duration::from_secs(5)).await.unwrap();
+        assert!(from_cache);
+        assert!(post_tap.elements.iter().any(|e| e.label == "PostTapPush"));
+        assert_eq!(ctl.attr_walk_count(), walks_after_fallback);
     }
 }
 

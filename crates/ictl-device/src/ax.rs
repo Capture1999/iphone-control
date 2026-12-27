@@ -246,7 +246,9 @@ impl Tunnel {
                 handshake: true,
             })?;
             let hs_wait = rem2.min(self.ax_connect_wait());
-            let s = AxSession::connect(stream, hs_wait).await?.with_request_timeout(self.ax_request_timeout);
+            let s = AxSession::connect_with_push_cache(stream, hs_wait, self.ax_push_cache)
+                .await?
+                .with_request_timeout(self.ax_request_timeout);
             tracing::debug!("remoteAXService: opened");
             self.ax = Some(s);
         }
@@ -269,6 +271,84 @@ impl Tunnel {
             s.close_within(deadline.saturating_duration_since(Instant::now())).await;
             tracing::debug!("remoteAXService: closed");
         }
+    }
+
+    /// Attempts an opt-in L0 pushed-tree read from the open `remoteAXService` session's cached `TREE_DUMP` push
+    /// (`IPHONE_CONTROL_AX_PUSH_CACHE=1`), returning `Ok(Some(AxScreen))` on a verified hit or `Ok(None)` so the
+    /// caller falls back cleanly to a full [`Self::ax_screen`] walk.
+    ///
+    /// Guards against stale or degenerate pushes by checking:
+    /// - push caching is enabled, `max_age > 0`, and a live AX session already holds a push newer than `since`
+    ///   and within `max_age`;
+    /// - the pushed tree contains more than just the application root and has at least one positioned child;
+    /// - a single-RTT live `FRONTMOST_APP` check confirms the foreground PID still matches `pushed.tree.app_pid()`
+    ///   (mismatch immediately invalidates the push cache and returns `Ok(None)`).
+    pub async fn ax_pushed_screen(
+        &mut self,
+        since: Option<Instant>,
+        max_age: Duration,
+        overlays: bool,
+    ) -> Result<Option<AxScreen>> {
+        if !self.ax_push_cache || max_age.is_zero() || !self.ax_open() {
+            return Ok(None);
+        }
+        let Some(pushed) = self.ax.as_ref().and_then(|s| s.latest_pushed_since(since, max_age)) else {
+            return Ok(None);
+        };
+        if pushed.tree.elements.len() <= 1 || !pushed.tree.elements.iter().skip(1).any(|e| e.frame.is_some()) {
+            tracing::debug!(
+                "remoteAXService: L0 pushed tree too sparse/unpositioned ({} elements), falling back to walk",
+                pushed.tree.elements.len()
+            );
+            return Ok(None);
+        }
+        let pid_wait = Duration::from_millis(500).min(self.ax_request_timeout);
+        let live_pid = {
+            let Some(s) = self.ax.as_ref() else { return Ok(None) };
+            match s.frontmost_app_within(pid_wait).await {
+                Ok(app) => app.pid,
+                Err(e) => {
+                    tracing::debug!("remoteAXService: L0 push frontmost PID check failed, falling back to walk: {e}");
+                    s.invalidate_pushed();
+                    return Ok(None);
+                }
+            }
+        };
+        if live_pid != pushed.tree.app_pid() {
+            tracing::debug!(
+                "remoteAXService: L0 push PID mismatch (pushed {}, frontmost {}), invalidating",
+                pushed.tree.app_pid(),
+                live_pid
+            );
+            self.invalidate_ax_push_cache();
+            return Ok(None);
+        }
+        let _ = self.springboard_pid().await;
+        let ov = if overlays {
+            self.ax_overlays_report(live_pid).await
+        } else {
+            AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: self.ax_cache.pid() }
+        };
+        let mut screen = AxScreen {
+            app: pushed.tree.elements.clone(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: live_pid,
+            springboard_front: false,
+            at: pushed.at,
+        };
+        screen.apply_overlays(ov);
+        tracing::debug!(
+            "remoteAXService: L0 push cache hit (pid {}, {} elements, initial={}, age={}ms)",
+            live_pid,
+            screen.app.len(),
+            pushed.tree.initial,
+            pushed.at.elapsed().as_millis()
+        );
+        Ok(Some(screen))
     }
 
     /// The screen's elements as they are now: a walk of the frontmost app's tree, and (with `overlays`)
@@ -1189,6 +1269,382 @@ impl Tunnel {
         }
         server
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct TestAxPushController {
+    frontmost_pid: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    attr_walks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    push_tx: tokio::sync::mpsc::UnboundedSender<(i64, Option<String>, String, tokio::sync::oneshot::Sender<()>)>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for TestAxPushController {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl TestAxPushController {
+    pub fn set_frontmost_pid(&self, pid: i64) {
+        self.frontmost_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn attr_walk_count(&self) -> usize {
+        self.attr_walks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sends an unsolicited `TREE_DUMP` frame (`InitialDump` or `AdditionalData`) and waits until the session's
+    /// `read_loop` has acknowledged it and updated its cache.
+    pub async fn push_dump(&self, pid: i64, button_label: Option<&str>, kind: &str) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.push_tx
+            .send((pid, button_label.map(str::to_owned), kind.to_owned(), ack_tx))
+            .expect("test push server running");
+        let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+        // Yield briefly so `read_loop` finishes storing `latest_push` after writing the DTX ACK.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+/// Spins up an in-memory duplex `Tunnel` + `AxSession` server that supports unsolicited `TREE_DUMP` pushes,
+/// dynamic `FRONTMOST_APP` PID switching, and full `ATTRIBUTES` walks (for PR 3 unit tests).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub async fn test_ax_push_tunnel(
+    initial_pid: i64,
+    walk_button_label: &str,
+    push_cache_enabled: bool,
+) -> (Tunnel, tokio::io::DuplexStream, TestAxPushController) {
+    use ictl_ax::{Obj, archive, dtx, session::request, tree::attr};
+    use plist::{Dictionary, Uid, Value};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    fn cls(name: &str) -> Value {
+        let mut d = Dictionary::new();
+        d.insert("$classname".into(), Value::String(name.into()));
+        d.insert("$classes".into(), Value::Array(vec![Value::String(name.into())]));
+        Value::Dictionary(d)
+    }
+
+    fn wrap_archive(mut objs: Vec<Value>) -> Vec<u8> {
+        let mut objects = vec![Value::String("$null".into())];
+        objects.append(&mut objs);
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+        let mut root = Dictionary::new();
+        root.insert("$version".into(), Value::Integer(100_000u64.into()));
+        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        root.insert("$top".into(), Value::Dictionary(top));
+        root.insert("$objects".into(), Value::Array(objects));
+        let mut out = Vec::new();
+        Value::Dictionary(root).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    fn rect_val(x: f64, y: f64, w: f64, h: f64, objs: &mut Vec<Value>) -> Uid {
+        let s_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String(format!("{{{{{x}, {y}}}, {{{w}, {h}}}}}")));
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSValue"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.special".into(), Value::Integer(3i64.into()));
+        d.insert("NS.rectval".into(), Value::Uid(s_uid));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn trans_obj(pid: i64, id: u64, is_app: bool, objs: &mut Vec<Value>) -> Uid {
+        let id_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Integer(id.into()));
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslationObject"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("pid".into(), Value::Integer(pid.into()));
+        d.insert("objectID".into(), Value::Uid(id_uid));
+        d.insert("isApplicationElement".into(), Value::Boolean(is_app));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn ns_dict(pairs: Vec<(Value, Uid)>, objs: &mut Vec<Value>) -> Uid {
+        let mut keys = Vec::with_capacity(pairs.len());
+        let mut vals = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let ku = Uid::new((objs.len() + 1) as u64);
+            objs.push(k);
+            keys.push(Value::Uid(ku));
+            vals.push(Value::Uid(v));
+        }
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSDictionary"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.keys".into(), Value::Array(keys));
+        d.insert("NS.objects".into(), Value::Array(vals));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn ns_array(items: Vec<Uid>, objs: &mut Vec<Value>) -> Uid {
+        let cls_uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("NSArray"));
+        let mut d = Dictionary::new();
+        d.insert("$class".into(), Value::Uid(cls_uid));
+        d.insert("NS.objects".into(), Value::Array(items.into_iter().map(Value::Uid).collect()));
+        let uid = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(d));
+        uid
+    }
+
+    fn encode_frontmost(pid: i64) -> Vec<u8> {
+        let mut objs = vec![Value::String("$placeholder".into())];
+        let app_u = trans_obj(pid, 1, true, &mut objs);
+        let resp_cls = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslatorResponse"));
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(app_u));
+        objs[0] = Value::Dictionary(resp);
+        wrap_archive(objs)
+    }
+
+    fn encode_attrs(
+        pid: i64,
+        id: u64,
+        label: &str,
+        xc_type: i64,
+        frame: (f64, f64, f64, f64),
+        child: Option<u64>,
+    ) -> Vec<u8> {
+        let mut objs = vec![Value::String("$placeholder".into())];
+        let obj_u = trans_obj(pid, id, id == 1, &mut objs);
+        let lbl_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String(label.into()));
+        let xc_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Integer(xc_type.into()));
+        let rect_u = rect_val(frame.0, frame.1, frame.2, frame.3, &mut objs);
+        let kids_u = if let Some(cid) = child {
+            let cu = trans_obj(pid, cid, false, &mut objs);
+            ns_array(vec![cu], &mut objs)
+        } else {
+            ns_array(vec![], &mut objs)
+        };
+        let dict_u = ns_dict(
+            vec![
+                (Value::Integer((attr::LABEL as i64).into()), lbl_u),
+                (Value::Integer((attr::AUTOMATION_TYPE as i64).into()), xc_u),
+                (Value::Integer((attr::FRAME as i64).into()), rect_u),
+                (Value::Integer((attr::CHILDREN as i64).into()), kids_u),
+            ],
+            &mut objs,
+        );
+        let resp_cls = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslatorResponse"));
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+        resp.insert("associatedTranslationObject".into(), Value::Uid(obj_u));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(dict_u));
+        objs[0] = Value::Dictionary(resp);
+        wrap_archive(objs)
+    }
+
+    fn encode_push(pid: i64, button_label: Option<&str>, kind: &str) -> Vec<u8> {
+        let mut objs = vec![Value::String("$placeholder".into())];
+        let resp_cls = Uid::new((objs.len() + 1) as u64);
+        objs.push(cls("AXPTranslatorResponse"));
+        let app_u = trans_obj(pid, 1, true, &mut objs);
+
+        let mut dump_entries = Vec::new();
+        // Entry 1: frontmost app (type 4)
+        let mut e4 = Dictionary::new();
+        e4.insert("$class".into(), Value::Uid(resp_cls));
+        e4.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+        e4.insert("resultData".into(), Value::Uid(app_u));
+        let e4_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(e4));
+        dump_entries.push(e4_u);
+
+        // Root attrs (type 5)
+        let app_lbl = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String("DemoApp".into()));
+        let app_rect = rect_val(0.0, 0.0, 390.0, 844.0, &mut objs);
+        let app_xc = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Integer(2i64.into()));
+        let btn_u = button_label.map(|_| trans_obj(pid, 2, false, &mut objs));
+        let kids_u = ns_array(btn_u.into_iter().collect(), &mut objs);
+        let root_dict = ns_dict(
+            vec![
+                (Value::Integer((attr::LABEL as i64).into()), app_lbl),
+                (Value::Integer((attr::FRAME as i64).into()), app_rect),
+                (Value::Integer((attr::AUTOMATION_TYPE as i64).into()), app_xc),
+                (Value::Integer((attr::CHILDREN as i64).into()), kids_u),
+            ],
+            &mut objs,
+        );
+        let mut e5_root = Dictionary::new();
+        e5_root.insert("$class".into(), Value::Uid(resp_cls));
+        e5_root.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+        e5_root.insert("associatedTranslationObject".into(), Value::Uid(app_u));
+        e5_root.insert("resultData".into(), Value::Uid(root_dict));
+        let e5_root_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::Dictionary(e5_root));
+        dump_entries.push(e5_root_u);
+
+        if let Some(btn_label) = button_label {
+            let btn_obj_u = btn_u.expect("created above");
+            let lbl_u = Uid::new((objs.len() + 1) as u64);
+            objs.push(Value::String(btn_label.into()));
+            let rect_u = rect_val(20.0, 100.0, 120.0, 44.0, &mut objs);
+            let traits_u = Uid::new((objs.len() + 1) as u64);
+            objs.push(Value::Integer(1i64.into())); // BUTTON trait
+            let mut pairs = vec![
+                (Value::Integer((attr::LABEL as i64).into()), lbl_u),
+                (Value::Integer((attr::FRAME as i64).into()), rect_u),
+                (Value::Integer((attr::TRAITS as i64).into()), traits_u),
+            ];
+            if kind != "AXPTreeDumpTypeInitialDump" {
+                let xc_u = Uid::new((objs.len() + 1) as u64);
+                objs.push(Value::Integer(9i64.into())); // Button
+                pairs.push((Value::Integer((attr::AUTOMATION_TYPE as i64).into()), xc_u));
+            }
+            let btn_dict = ns_dict(pairs, &mut objs);
+            let mut e5_btn = Dictionary::new();
+            e5_btn.insert("$class".into(), Value::Uid(resp_cls));
+            e5_btn.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+            e5_btn.insert("associatedTranslationObject".into(), Value::Uid(btn_obj_u));
+            e5_btn.insert("resultData".into(), Value::Uid(btn_dict));
+            let e5_btn_u = Uid::new((objs.len() + 1) as u64);
+            objs.push(Value::Dictionary(e5_btn));
+            dump_entries.push(e5_btn_u);
+        }
+
+        let dump_arr_u = ns_array(dump_entries, &mut objs);
+        let kind_u = Uid::new((objs.len() + 1) as u64);
+        objs.push(Value::String(kind.into()));
+        let res_dict_u = ns_dict(
+            vec![(Value::String("treeDump".into()), dump_arr_u), (Value::String("treeDumpType".into()), kind_u)],
+            &mut objs,
+        );
+        let mut outer = Dictionary::new();
+        outer.insert("$class".into(), Value::Uid(resp_cls));
+        outer.insert("associatedRequestType".into(), Value::Integer(request::TREE_DUMP.into()));
+        outer.insert("notification".into(), Value::Integer(0i64.into()));
+        outer.insert("error".into(), Value::Integer(0i64.into()));
+        outer.insert("resultData".into(), Value::Uid(res_dict_u));
+        objs[0] = Value::Dictionary(outer);
+        wrap_archive(objs)
+    }
+
+    let frontmost_pid = Arc::new(AtomicI64::new(initial_pid));
+    let attr_walks = Arc::new(AtomicUsize::new(0));
+    let (push_tx, mut push_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(i64, Option<String>, String, tokio::sync::oneshot::Sender<()>)>();
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let pid_srv = frontmost_pid.clone();
+    let walks_srv = attr_walks.clone();
+    let walk_label = walk_button_label.to_owned();
+
+    let server = tokio::spawn(async move {
+        let (mut r, mut w) = tokio::io::split(theirs);
+        // Complete handshake.
+        while let Ok(f) = dtx::read_frame(&mut r).await {
+            match f.selector().as_deref() {
+                Some("deviceAPIVersion") => {
+                    let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                    if w.write_all(&rep).await.is_err() {
+                        return;
+                    }
+                }
+                Some("clientNeedsAccessibility:") => break,
+                _ => {}
+            }
+        }
+        let mut next_id = 300u32;
+        let mut pending_acks: std::collections::HashMap<u32, tokio::sync::oneshot::Sender<()>> =
+            std::collections::HashMap::new();
+        loop {
+            tokio::select! {
+                Some((pid, btn_label, kind, ack_tx)) = push_rx.recv() => {
+                    let id = next_id;
+                    next_id += 1;
+                    pending_acks.insert(id, ack_tx);
+                    let body = encode_push(pid, btn_label.as_deref(), &kind);
+                    let msg = dtx::invocation(id, "processDataFromRemoteDevice:", vec![archive::encode_data(&body)], true);
+                    if w.write_all(&msg).await.is_err() {
+                        return;
+                    }
+                }
+                res = dtx::read_frame(&mut r) => {
+                    let Ok(f) = res else { return };
+                    if f.msg_type == dtx::MSG_ACK {
+                        if let Some(tx) = pending_acks.remove(&f.identifier) {
+                            let _ = tx.send(());
+                        }
+                        continue;
+                    }
+                    if f.selector().as_deref() != Some("processDataFromHost:") {
+                        continue;
+                    }
+                    let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                    let Ok(req) = archive::decode(&inner) else { continue };
+                    let req_type = req.field("requestType").and_then(Obj::as_int).unwrap_or(0) as i64;
+                    let body = match req_type {
+                        request::FRONTMOST_APP => encode_frontmost(pid_srv.load(Ordering::SeqCst)),
+                        request::ATTRIBUTES => {
+                            walks_srv.fetch_add(1, Ordering::SeqCst);
+                            let pid = pid_srv.load(Ordering::SeqCst);
+                            let oid = req
+                                .field("translation")
+                                .and_then(|t| t.field("objectID"))
+                                .and_then(Obj::as_int)
+                                .unwrap_or(1) as u64;
+                            if oid == 1 {
+                                encode_attrs(pid, 1, "DemoApp", 2, (0.0, 0.0, 390.0, 844.0), Some(2))
+                            } else {
+                                encode_attrs(pid, 2, &walk_label, 9, (20.0, 100.0, 120.0, 44.0), None)
+                            }
+                        }
+                        _ => continue,
+                    };
+                    let id = next_id;
+                    next_id += 1;
+                    let msg = dtx::invocation(id, "processDataFromRemoteDevice:", vec![archive::encode_data(&body)], false);
+                    if w.write_all(&msg).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let session = ictl_ax::Session::connect_with_push_cache(
+        Box::new(ours) as Box<dyn idevice::ReadWrite>,
+        Duration::from_secs(2),
+        push_cache_enabled,
+    )
+    .await
+    .unwrap();
+    let (mut tunnel, peer) = Tunnel::for_test_duplex();
+    tunnel.set_ax_push_cache(push_cache_enabled);
+    tunnel.set_ax_session_for_test(session);
+    (tunnel, peer, TestAxPushController { frontmost_pid, attr_walks, push_tx, server })
 }
 
 #[cfg(test)]
@@ -2546,6 +3002,7 @@ mod wedge_tests {
             display: Default::default(),
             display_wish: Default::default(),
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
+            ax_push_cache: false,
         };
         let t0 = tokio::time::Instant::now();
         let e = tunnel.ax().await.err().expect("nothing answered");
@@ -2750,5 +3207,51 @@ mod wedge_tests {
 
         assert_eq!(*seen_displays.lock().unwrap(), [Some(2), Some(1), Some(2), None]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ax_pushed_screen_hits_on_matching_pid_and_falls_back_on_mismatch_or_invalidation() {
+        let (mut tunnel, _peer, ctl) = test_ax_push_tunnel(10, "WalkButton", true).await;
+        // No push yet -> None.
+        assert!(tunnel.ax_pushed_screen(None, Duration::from_secs(5), false).await.unwrap().is_none());
+
+        // Degenerate single-element (root-only) push is rejected so callers fall back to WALK.
+        ctl.push_dump(10, None, "AXPTreeDumpTypeInitialDump").await;
+        assert!(tunnel.ax_pushed_screen(None, Duration::from_secs(5), false).await.unwrap().is_none());
+
+        // Positioned 2-element InitialDump hits when live frontmost PID matches.
+        ctl.push_dump(10, Some("PushInitial"), "AXPTreeDumpTypeInitialDump").await;
+        let hit = tunnel
+            .ax_pushed_screen(None, Duration::from_secs(5), false)
+            .await
+            .unwrap()
+            .expect("matching PID push must hit L0");
+        assert_eq!(hit.app_pid, 10);
+        assert_eq!(hit.app.len(), 2);
+        assert_eq!(hit.app[1].label, "PushInitial");
+        assert_eq!(ctl.attr_walk_count(), 0, "L0 push hit must not send ATTRIBUTES walk queries");
+
+        // AdditionalData replaces InitialDump in place.
+        ctl.push_dump(10, Some("PushComplete"), "AXPTreeDumpTypeAdditionalData").await;
+        let hit2 = tunnel
+            .ax_pushed_screen(None, Duration::from_secs(5), false)
+            .await
+            .unwrap()
+            .expect("upgraded AdditionalData must hit L0");
+        assert_eq!(hit2.app[1].label, "PushComplete");
+        assert_eq!(hit2.app[1].xc_type, 9);
+
+        // `since` newer than push (post-action invalidation) or `max_age == 0` returns None.
+        assert!(tunnel.ax_pushed_screen(Some(Instant::now()), Duration::from_secs(5), false).await.unwrap().is_none());
+        assert!(tunnel.ax_pushed_screen(None, Duration::ZERO, false).await.unwrap().is_none());
+
+        // PID mismatch invalidates the cached push and returns None so caller falls back to WALK.
+        ctl.set_frontmost_pid(20);
+        assert!(tunnel.ax_pushed_screen(None, Duration::from_secs(5), false).await.unwrap().is_none());
+        ctl.set_frontmost_pid(10);
+        assert!(
+            tunnel.ax_pushed_screen(None, Duration::from_secs(5), false).await.unwrap().is_none(),
+            "PID mismatch must have invalidated the stale cached push"
+        );
     }
 }

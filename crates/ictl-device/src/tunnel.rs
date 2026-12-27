@@ -86,6 +86,8 @@ pub struct Tunnel {
     pub(crate) display_wish: display::DisplayWish,
     /// Per-request reply timeout for `remoteAXService` sessions on this tunnel (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
     pub(crate) ax_request_timeout: Duration,
+    /// Opt-in L0 caching of unsolicited `TREE_DUMP` pushes on `remoteAXService` (`IPHONE_CONTROL_AX_PUSH_CACHE`)
+    pub(crate) ax_push_cache: bool,
 }
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
@@ -108,6 +110,7 @@ impl Tunnel {
         handshake: RsdHandshake,
         display_wish: display::DisplayWish,
         ax_request_timeout: Duration,
+        ax_push_cache: bool,
     ) -> Self {
         Self {
             adapter,
@@ -122,6 +125,7 @@ impl Tunnel {
             display: display::DisplayState::default(),
             display_wish,
             ax_request_timeout,
+            ax_push_cache,
         }
     }
 
@@ -157,6 +161,7 @@ impl Tunnel {
             },
             display::DisplayWish::Auto,
             ictl_ax::session::REQUEST_TIMEOUT,
+            false,
         );
         (tunnel, theirs)
     }
@@ -164,6 +169,34 @@ impl Tunnel {
     /// Sets which display this tunnel targets (`IPHONE_CONTROL_DISPLAY`).
     pub fn set_display_wish(&mut self, wish: display::DisplayWish) {
         self.display_wish = wish;
+    }
+
+    /// Enables or disables opt-in L0 `TREE_DUMP` push caching on this tunnel's `remoteAXService` session.
+    pub fn set_ax_push_cache(&mut self, enabled: bool) {
+        self.ax_push_cache = enabled;
+        if let Some(s) = self.ax.as_ref() {
+            s.set_push_cache(enabled);
+        }
+    }
+
+    /// Whether opt-in L0 `TREE_DUMP` push caching is enabled on this tunnel.
+    pub fn ax_push_cache(&self) -> bool {
+        self.ax_push_cache
+    }
+
+    /// Invalidates any cached unsolicited `TREE_DUMP` push held by the active `remoteAXService` session.
+    pub fn invalidate_ax_push_cache(&self) {
+        if let Some(s) = self.ax.as_ref() {
+            s.invalidate_pushed();
+        }
+    }
+
+    /// Test-only helper to attach an in-memory `remoteAXService` session directly to this tunnel.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_ax_session_for_test(&mut self, session: ax::AxSession) {
+        self.ax_cache.on_ax_session_reset();
+        self.ax = Some(session);
     }
 
     /// Test-only helper to seed the tunnel's cached display listing without a live CoreDevice peer.

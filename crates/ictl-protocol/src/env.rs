@@ -46,6 +46,9 @@ pub const WIFI_DISCOVERY: &str = "ICTL_WIFI_DISCOVERY";
 pub const HID_IDLE_SECS: &str = "IPHONE_CONTROL_HID_IDLE_SECS";
 /// Per-request reply timeout (ms) for iOS 27+ native `remoteAXService` calls; default 4000, range 1000..=60000
 pub const AX_TIMEOUT_MS: &str = "IPHONE_CONTROL_AX_TIMEOUT_MS";
+/// `1` (or true/yes/on): under native control, consume unsolicited `AXPRemoteCacheManager` `TREE_DUMP` pushes as an
+/// age-gated L0 cache before falling back to an active attribute walk; off by default
+pub const AX_PUSH_CACHE: &str = "IPHONE_CONTROL_AX_PUSH_CACHE";
 /// `1` (or true/yes/on): under native control, a tap by text whose target the last read had is checked with two
 /// requests (the target alone, the element on top at the tap point) instead of reading the screen again; off by default
 pub const TAP_KNOWN: &str = "IPHONE_CONTROL_TAP_KNOWN";
@@ -135,6 +138,7 @@ pub const ALL: &[Var] = &[
     var(WIFI_DISCOVERY, Kind::Setting, false),
     var(HID_IDLE_SECS, Kind::Setting, true),
     var(AX_TIMEOUT_MS, Kind::Setting, true),
+    var(AX_PUSH_CACHE, Kind::Setting, true),
     var(TAP_KNOWN, Kind::Setting, true),
     var(GUARD_SENSITIVE, Kind::Setting, true),
     var(TYPE_KEYS, Kind::Setting, true),

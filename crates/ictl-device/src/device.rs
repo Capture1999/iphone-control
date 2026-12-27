@@ -99,6 +99,7 @@ pub struct Device {
     link: Link,
     display_wish: display::DisplayWish,
     ax_request_timeout: Duration,
+    ax_push_cache: bool,
 }
 
 impl Device {
@@ -168,6 +169,7 @@ impl Device {
             link: dev.link,
             display_wish: display::DisplayWish::Auto,
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
+            ax_push_cache: false,
         }
     }
 
@@ -183,6 +185,13 @@ impl Device {
         if !timeout.is_zero() {
             self.ax_request_timeout = timeout;
         }
+        self
+    }
+
+    /// Enables or disables opt-in L0 caching of unsolicited `TREE_DUMP` pushes on native `remoteAXService` sessions
+    /// opened from this handle (`IPHONE_CONTROL_AX_PUSH_CACHE`).
+    pub fn with_ax_push_cache(mut self, enabled: bool) -> Self {
+        self.ax_push_cache = enabled;
         self
     }
 
@@ -420,7 +429,7 @@ impl Device {
             }
             let stream = adapter.connect(rsd_port).await?;
             let handshake = RsdHandshake::new(stream).await?;
-            Ok(Tunnel::new(adapter, handshake, self.display_wish.clone(), self.ax_request_timeout))
+            Ok(Tunnel::new(adapter, handshake, self.display_wish.clone(), self.ax_request_timeout, self.ax_push_cache))
         })
         .await
     }

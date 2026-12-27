@@ -59,6 +59,9 @@ pub struct Config {
     pub hid_idle: Duration,
     /// Per-request reply timeout for iOS 27+ native `remoteAXService` calls (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
     pub ax_request_timeout: Duration,
+    /// Opt-in L0 cache consuming unsolicited `TREE_DUMP` pushes from `remoteAXService` (`IPHONE_CONTROL_AX_PUSH_CACHE`,
+    /// off by default)
+    pub ax_push_cache: bool,
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
     /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
     pub tap_known: bool,
@@ -342,6 +345,7 @@ impl Config {
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
             ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
+            ax_push_cache: switched_on(env(crate::protocol::env::AX_PUSH_CACHE).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
@@ -393,6 +397,7 @@ impl Config {
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
+            ax_push_cache: false,
             tap_known: false,
             guard_sensitive: true,
             type_keys: None,

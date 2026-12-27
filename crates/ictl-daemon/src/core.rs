@@ -820,6 +820,7 @@ impl Daemon {
         Device::from_endpoint_with(ep, discovery.as_ref())
             .with_display_wish(self.display_wish())
             .with_ax_request_timeout(self.cfg.ax_request_timeout)
+            .with_ax_push_cache(self.cfg.ax_push_cache)
     }
 
     /// Whether any foreground action is currently queued waiting for the device lock.
@@ -1535,6 +1536,7 @@ impl Daemon {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
             let mut t = Box::pin(device.open_tunnel()).await?;
             t.set_display_wish(self.display_wish());
+            t.set_ax_push_cache(self.cfg.ax_push_cache);
             g.session.tunnel = Some(t);
         }
         Ok(g.session.tunnel.as_mut().expect("刚建好"))

@@ -520,6 +520,35 @@ impl Daemon {
         pids.into_iter().filter(|p| g.dev.web_pids.get(*p) == Some(&true)).collect()
     }
 
+    /// Attempts to serve an age-gated native tree read (`max_age > 0`) from the opt-in `TREE_DUMP` L0 push cache
+    /// (`IPHONE_CONTROL_AX_PUSH_CACHE=1`), returning `None` on miss/invalidation so callers fall back cleanly to
+    /// [`Self::ax_tree`].
+    pub(crate) async fn ax_pushed_tree(&self, g: &mut Inner, max_age: Duration) -> Option<(Tree, Instant)> {
+        if !self.cfg.ax_push_cache || max_age.is_zero() {
+            return None;
+        }
+        let since = g.cache.acted_at;
+        let screen = {
+            let t = g.session.tunnel.as_mut()?;
+            t.ax_pushed_screen(since, max_age, true).await.ok().flatten()?
+        };
+        g.session.ax_used = Some(Instant::now());
+        g.dev.ax_restart.record_success();
+        let pushed_at = screen.at;
+        let tree = self.snapshot_tree(g, &screen).await.ok()?;
+        let has_overlay = screen.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+        let app_elements = (!has_overlay).then_some(tree.elements.len());
+        g.cache.sparse_pid = next_sparse_pid(
+            g.cache.sparse_pid,
+            screen.app_pid,
+            screen.springboard_front,
+            app_elements,
+            false,
+            Instant::now(),
+        );
+        Some((tree, pushed_at))
+    }
+
     /// The screen's elements through remoteAXService (see [`Self::ax_read`])
     pub(crate) async fn ax_tree(&self, g: &mut Inner, wait: Duration) -> crate::error::Result<Tree> {
         self.ax_tree_with(g, wait, true).await

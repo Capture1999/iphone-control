@@ -7,12 +7,10 @@
 //! `deviceAPIVersion` before `clientNeedsAccessibility:` keeps it answering without WDA (round 3).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(feature = "debug-cmds")]
-use std::sync::Weak;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use plist::Value;
@@ -21,9 +19,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::archive::{self, Obj, ObjectRef, Param};
 use crate::dtx::{self, Frame};
-#[cfg(feature = "debug-cmds")]
-use crate::tree::Pushed;
-use crate::tree::{self, Element, attr};
+use crate::tree::{self, Element, Pushed, attr};
 use crate::{AxError, Result};
 
 /// What Xcode 27's AXAuditRemoteDevice answers when the phone asks `hostAPIVersion`
@@ -283,7 +279,6 @@ impl std::fmt::Display for TimeoutDetail {
 }
 
 /// A pushed tree and when it came
-#[cfg(feature = "debug-cmds")]
 #[derive(Debug, Clone)]
 pub struct PushedAt {
     pub tree: Pushed,
@@ -292,6 +287,8 @@ pub struct PushedAt {
 
 /// Where answers go while requests are out (one caller at a time, [`Session::requests`])
 type Waiter = Arc<Mutex<Option<mpsc::UnboundedSender<Response>>>>;
+/// Latest unsolicited `TREE_DUMP` push captured when opt-in push caching is enabled
+type LatestPush = Arc<Mutex<Option<Arc<PushedAt>>>>;
 /// Attribute requests sent at once in a walk: answers carry the element they are for, so they need no waiting one by
 /// one (a walk of 57 elements took 2.5 s one at a time over USB)
 const BATCH: usize = 64;
@@ -311,8 +308,12 @@ pub struct Session<S> {
     waiter: Waiter,
     /// Weak handle to `read_loop`'s watch sender so `receiver_count()` stays `0` unless a caller is actively in
     /// [`Session::wait_push`], and dropping `read_loop`'s sole `Arc` wakes any waiting subscriber on close.
-    #[cfg(feature = "debug-cmds")]
     pushes: Weak<watch::Sender<Option<Arc<PushedAt>>>>,
+    /// Opt-in flag enabling `read_loop` to decode unsolicited `TREE_DUMP` pushes into `latest_push` as an L0 cache
+    /// (defaults to `false` so idle pushes remain zero-cost unless explicitly opted in).
+    cache_pushes: Arc<AtomicBool>,
+    /// Most recent `TREE_DUMP` push decoded while `cache_pushes` is enabled; cleared on invalidation or close.
+    latest_push: LatestPush,
     closed: watch::Receiver<bool>,
     /// Monotonic timestamp when [`Session::connect`] started (used for [`TimeoutDetail::session_age`]).
     opened_at: Instant,
@@ -487,8 +488,14 @@ impl<T> PendingMap<T> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
-    /// Handshake on a fresh connection to the service, within `wait`
+    /// Handshake on a fresh connection to the service, within `wait` (unsolicited push caching disabled by default)
     pub async fn connect(stream: S, wait: Duration) -> Result<Self> {
+        Self::connect_with_push_cache(stream, wait, false).await
+    }
+
+    /// Handshake on a fresh connection to the service, within `wait`, with initial opt-in L0 `TREE_DUMP` push
+    /// caching configured before `read_loop` starts so the first post-handshake push is never missed.
+    pub async fn connect_with_push_cache(stream: S, wait: Duration, cache_pushes: bool) -> Result<Self> {
         let opened_at = Instant::now();
         let deadline = tokio::time::Instant::now() + wait;
         let last_frame_nanos = Arc::new(AtomicU64::new(0));
@@ -534,10 +541,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
-        #[cfg(feature = "debug-cmds")]
         let push_tx = Arc::new(watch::Sender::new(None));
-        #[cfg(feature = "debug-cmds")]
         let pushes = Arc::downgrade(&push_tx);
+        let cache_pushes = Arc::new(AtomicBool::new(cache_pushes));
+        let latest_push: LatestPush = Arc::default();
         let (closed_tx, closed) = watch::channel(false);
         #[cfg(test)]
         let test_stats = Arc::new(ReadLoopStats::default());
@@ -545,8 +552,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             reader,
             writer.clone(),
             waiter.clone(),
-            #[cfg(feature = "debug-cmds")]
             push_tx,
+            cache_pushes.clone(),
+            latest_push.clone(),
             closed_tx,
             opened_at,
             last_frame_nanos.clone(),
@@ -556,8 +564,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok(Self {
             writer,
             waiter,
-            #[cfg(feature = "debug-cmds")]
             pushes,
+            cache_pushes,
+            latest_push,
             closed,
             opened_at,
             last_frame_nanos,
@@ -573,12 +582,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     }
 }
 
-#[cfg_attr(any(test, feature = "debug-cmds"), allow(clippy::too_many_arguments))]
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
-    #[cfg(feature = "debug-cmds")] pushes: Arc<watch::Sender<Option<Arc<PushedAt>>>>,
+    pushes: Arc<watch::Sender<Option<Arc<PushedAt>>>>,
+    cache_pushes: Arc<AtomicBool>,
+    latest_push: LatestPush,
     closed: watch::Sender<bool>,
     opened_at: Instant,
     last_frame_nanos: Arc<AtomicU64>,
@@ -608,10 +619,8 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         if sel.as_deref() != Some("processDataFromRemoteDevice:") {
             continue;
         }
-        #[cfg(feature = "debug-cmds")]
-        let want_push = pushes.receiver_count() > 0;
-        #[cfg(not(feature = "debug-cmds"))]
-        let want_push = false;
+        let caching = cache_pushes.load(Ordering::Relaxed);
+        let want_push = caching || pushes.receiver_count() > 0;
         let has_waiter = waiter.lock().unwrap_or_else(|p| p.into_inner()).is_some();
         if !want_push && !has_waiter {
             #[cfg(test)]
@@ -620,11 +629,18 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
         let Some(arg0) = f.aux.first() else { continue };
         let borrowed_inner = archive::probe_root_data(arg0);
-        if !want_push {
-            // A waiter is active: only fast-drop frames whose top-level bplist fields prove they are unsolicited pushes
-            // (`associatedRequestType == TREE_DUMP` or `notification != 0`). Any probe failure falls back to full decode.
-            match borrowed_inner.and_then(archive::probe_response_header) {
-                Some((request_type, notification)) if request_type == request::TREE_DUMP || notification != 0 => {
+        match borrowed_inner.and_then(archive::probe_response_header) {
+            Some((request_type, notification)) => {
+                let is_tree_dump = request_type == request::TREE_DUMP;
+                let skip = if !want_push {
+                    // A waiter is active without push interest: fast-drop unsolicited pushes and notifications.
+                    is_tree_dump || notification != 0
+                } else {
+                    // Push caching or `wait_push` is active: decode `TREE_DUMP` pushes, but still fast-drop
+                    // non-`TREE_DUMP` notifications and stray replies when no waiter is active.
+                    !is_tree_dump && (notification != 0 || !has_waiter)
+                };
+                if skip {
                     #[cfg(test)]
                     stats.probe_skips.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(
@@ -634,12 +650,12 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     );
                     continue;
                 }
-                Some(_) => {}
-                None => {
-                    #[cfg(test)]
-                    stats.probe_fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
             }
+            None if !want_push => {
+                #[cfg(test)]
+                stats.probe_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
         }
         // an NSData holding the archived response
         let owned_inner;
@@ -664,17 +680,22 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             describe(&r.result)
         );
         if let Some(dump) = r.result.field("treeDump").and_then(Obj::as_array) {
-            #[cfg(feature = "debug-cmds")]
-            if pushes.receiver_count() > 0 {
+            let cache_on = cache_pushes.load(Ordering::Relaxed);
+            let has_sub = pushes.receiver_count() > 0;
+            if cache_on || has_sub {
                 let kind = r.result.field("treeDumpType").and_then(Obj::as_str).unwrap_or("");
                 #[cfg(test)]
                 stats.tree_dumps_built.fetch_add(1, Ordering::Relaxed);
                 if let Some(tree) = tree::from_dump(dump, kind) {
-                    pushes.send_replace(Some(Arc::new(PushedAt { tree, at: Instant::now() })));
+                    let pushed = Arc::new(PushedAt { tree, at: Instant::now() });
+                    if cache_on {
+                        *latest_push.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&pushed));
+                    }
+                    if has_sub {
+                        pushes.send_replace(Some(pushed));
+                    }
                 }
             }
-            #[cfg(not(feature = "debug-cmds"))]
-            let _ = dump;
             continue;
         }
         if r.notification != 0 || r.request_type == request::TREE_DUMP {
@@ -685,6 +706,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     }
     waiter.lock().unwrap_or_else(|p| p.into_inner()).take();
+    latest_push.lock().unwrap_or_else(|p| p.into_inner()).take();
     closed.send_replace(true);
 }
 
@@ -749,9 +771,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         build_timeout_detail(self.opened_at, &self.last_frame_nanos, op, phase, started, budget, skipped_replies)
     }
 
+    /// Enables or disables opt-in L0 caching of unsolicited `TREE_DUMP` pushes on this session.
+    pub fn with_push_cache(self, enabled: bool) -> Self {
+        self.set_push_cache(enabled);
+        self
+    }
+
+    /// Updates opt-in L0 push caching at runtime; disabling clears any cached push immediately.
+    pub fn set_push_cache(&self, enabled: bool) {
+        self.cache_pushes.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.invalidate_pushed();
+        }
+    }
+
+    /// Whether opt-in L0 `TREE_DUMP` push caching is currently enabled on this session.
+    pub fn push_cache_enabled(&self) -> bool {
+        self.cache_pushes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recently cached `TREE_DUMP` push if push caching is enabled, the session is open,
+    /// the push is at most `max_age` old, and (when `since` is set) arrived strictly after `since`.
+    pub fn latest_pushed_since(&self, since: Option<Instant>, max_age: Duration) -> Option<Arc<PushedAt>> {
+        if self.is_closed() || !self.push_cache_enabled() || max_age.is_zero() {
+            return None;
+        }
+        let guard = self.latest_push.lock().unwrap_or_else(|p| p.into_inner());
+        let pushed = guard.as_ref()?;
+        if pushed.at.elapsed() > max_age {
+            return None;
+        }
+        if since.is_some_and(|s| pushed.at <= s) {
+            return None;
+        }
+        Some(Arc::clone(pushed))
+    }
+
+    /// Clears the cached unsolicited `TREE_DUMP` push (called after mutating HID/app actions or PID mismatches).
+    pub fn invalidate_pushed(&self) {
+        self.latest_push.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
     /// returned only when no complete one follows within `timeout`
-    #[cfg(feature = "debug-cmds")]
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {
         if self.is_closed() {
             return None;
@@ -3194,7 +3256,6 @@ mod tests {
         server.abort();
     }
 
-    #[cfg(feature = "debug-cmds")]
     #[tokio::test]
     async fn wait_push_decodes_tree_dump_only_while_subscribed_and_exits_on_close() {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
@@ -3634,6 +3695,127 @@ mod tests {
         };
         let decoded = archive::decode(&inner).unwrap();
         assert_eq!(decoded.field("requestType"), Some(&Obj::Int(i128::from(CUSTOM_REQUEST_TYPE))));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_cache_captures_initial_upgrades_to_additional_skips_notifications_and_honors_invalidation() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let app = ObjectRef { pid: 140, id: 1, is_app: true };
+        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<u8>();
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<u32>();
+
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => break,
+                    _ => {}
+                }
+            }
+            let read_ack = tokio::spawn(async move {
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    if f.msg_type == dtx::MSG_ACK {
+                        let _ = ack_tx.send(f.identifier);
+                    }
+                }
+            });
+            while let Some(stage) = stage_rx.recv().await {
+                let (id, body) = match stage {
+                    1 => (2001, encode_tree_dump_push(app, "InitialLabel", "AXPTreeDumpTypeInitialDump", None)),
+                    2 => (2002, encode_tree_dump_push(app, "CompleteLabel", "AXPTreeDumpTypeAdditionalData", None)),
+                    // Non-TREE_DUMP notification bomb: must still be fast-dropped via probe_skips!
+                    3 => (2003, encode_bomb_push(0, 9)),
+                    4 => {
+                        (2004, encode_tree_dump_push(app, "IgnoredAfterDisable", "AXPTreeDumpTypeAdditionalData", None))
+                    }
+                    _ => continue,
+                };
+                let msg = dtx::invocation(id, "processDataFromRemoteDevice:", vec![archive::encode_data(&body)], true);
+                if send(&mut w, &msg).await.is_err() {
+                    break;
+                }
+            }
+            read_ack.abort();
+        });
+
+        let s = Session::connect_with_push_cache(ours, Duration::from_secs(2), true).await.unwrap();
+        assert!(s.push_cache_enabled());
+        assert!(s.latest_pushed_since(None, Duration::from_secs(5)).is_none());
+
+        // 1. InitialDump is captured into the L0 slot.
+        stage_tx.send(1).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(2001));
+        let p1 = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(p) = s.latest_pushed_since(None, Duration::from_secs(5)) {
+                    break p;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("InitialDump must populate L0 push cache");
+        assert!(p1.tree.initial);
+        assert_eq!(p1.tree.elements[0].label, "InitialLabel");
+        assert!(s.latest_pushed_since(None, Duration::ZERO).is_none(), "zero max_age bypasses L0 push cache");
+        assert!(
+            s.latest_pushed_since(Some(Instant::now()), Duration::from_secs(5)).is_none(),
+            "since after push timestamp must reject older push"
+        );
+
+        // 2. AdditionalData upgrades the cached slot seamlessly.
+        let before_upgrade = p1.at;
+        stage_tx.send(2).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(2002));
+        let p2 = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(p) = s.latest_pushed_since(Some(before_upgrade), Duration::from_secs(5)) {
+                    break p;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AdditionalData must upgrade L0 push cache");
+        assert!(!p2.tree.initial);
+        assert_eq!(p2.tree.elements[0].label, "CompleteLabel");
+        assert_eq!(s.test_stats.tree_dumps_built.load(Ordering::Relaxed), 2);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 2);
+
+        // 3. Non-TREE_DUMP notification bomb is STILL fast-dropped without full decode while push cache is active.
+        stage_tx.send(3).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(2003));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s.test_stats.probe_skips.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("non-TREE_DUMP notification must still hit probe_skips");
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 2);
+
+        // 4. Explicit invalidation clears the cached push immediately.
+        s.invalidate_pushed();
+        assert!(s.latest_pushed_since(None, Duration::from_secs(5)).is_none());
+
+        // 5. Disabling push caching returns subsequent pushes to zero-decode idle skips.
+        s.set_push_cache(false);
+        assert!(!s.push_cache_enabled());
+        stage_tx.send(4).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(2004));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s.test_stats.idle_skips.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disabled push cache must revert to idle_skips");
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 2);
+        assert!(s.latest_pushed_since(None, Duration::from_secs(5)).is_none());
         server.abort();
     }
 }
