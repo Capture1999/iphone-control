@@ -45,6 +45,18 @@ impl<T: Transport> WdaClient<T> {
         if path == "/status" {
             return self.send(method, path, body, timeout).await;
         }
+        self.gate()?;
+        let r = self.send(method, path, body, timeout).await;
+        self.settle(&r, timeout, abandon).await;
+        r
+    }
+
+    /// Rejects XCTest requests immediately once WDA has been marked stalled, so callers do not queue up full-timeout
+    /// calls while waiting for the daemon to restart WDA.
+    ///
+    /// Kept separate from [`Self::settle`] (instead of a generic closure-taking async wrapper) so `WdaClient` futures
+    /// stay shallow and do not push `ictl-daemon` over rustc's default recursion limit on Windows targets.
+    pub(super) fn gate(&self) -> Result<()> {
         // 已判定卡死：不再发、不再一次次等超时（一个工具调用里接连几个请求，每个都等满时限的话，
         // 设备会被占好几分钟，守护进程没机会重启 WDA）
         if let Some(reason) = self.stall_reason() {
@@ -54,8 +66,14 @@ impl<T: Transport> WdaClient<T> {
                 "WDA is considered stuck: {why}; waiting for the daemon to restart it"
             )));
         }
-        let r = self.send(method, path, body, timeout).await;
-        match &r {
+        Ok(())
+    }
+
+    /// Updates `unanswered` stall tracking after a non-`/status` XCTest request completes: resets on any answer
+    /// (`Ok` or `WdaError::Remote`), or on `no_answer()` optionally abandons the session, increments `unanswered`, and
+    /// issues a short `/wda/activeAppInfo` probe after long unanswered requests.
+    pub(super) async fn settle<R>(&self, r: &Result<R>, timeout: Duration, abandon: Option<&str>) {
+        match r {
             Err(e) if e.no_answer() => {
                 if let Some(sid) = abandon {
                     self.delete_session(sid).await;
@@ -72,10 +90,9 @@ impl<T: Transport> WdaClient<T> {
                     }
                 }
             }
-            _ if answered(&r) => self.unanswered.store(0, Ordering::Relaxed),
+            _ if answered(r) => self.unanswered.store(0, Ordering::Relaxed),
             _ => {}
         }
-        r
     }
 
     /// 连续三次无应答，或长请求和其短探测均无应答时，后续请求不再发送，等待守护进程恢复。
@@ -100,15 +117,24 @@ impl<T: Transport> WdaClient<T> {
         self.unanswered.load(Ordering::Relaxed) & !UNANSWERED_PROBE
     }
 
-    pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
-        let body = body.map(|b| b.to_string().into_bytes());
-        let (status, raw) = self.transport.send(method, path, body, timeout).await.map_err(|e| match e.kind() {
+    /// Maps transport-level `io::Error` into [`WdaError`] (shared by generic JSON calls and `/screenshot`).
+    pub(super) fn transport_error(method: &str, path: &str, e: std::io::Error) -> WdaError {
+        match e.kind() {
             std::io::ErrorKind::TimedOut => WdaError::Timeout(e.to_string().into()),
             crate::http::WRITE_FAILED if acts(method, path) => WdaError::Write(e.to_string().into()),
             crate::http::AFTER_SENT => WdaError::Interrupted(e.to_string().into()),
             _ => WdaError::Unavailable(e.to_string().into()),
-        })?;
-        let v: Value = match serde_json::from_slice(&raw) {
+        }
+    }
+
+    pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
+        let body = body.map(|b| b.to_string().into_bytes());
+        let (status, raw) = self
+            .transport
+            .send_body(method, path, body, timeout)
+            .await
+            .map_err(|e| Self::transport_error(method, path, e))?;
+        let v: Value = match serde_json::from_slice(raw.as_bytes()) {
             Ok(v) => v,
             Err(_) if status >= 400 => {
                 return Err(WdaError::Remote { kind: "http".into(), message: status.to_string() });
