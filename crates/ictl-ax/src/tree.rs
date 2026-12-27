@@ -29,6 +29,9 @@ pub mod attr {
     /// Selected text range (`NSValue` with `NS.special = 4`, UTF-16 code-unit `location` and `length`; `location = 2147483647` when unset)
     pub const SELECTED_TEXT_RANGE: i128 = 47;
     pub const VALUE: i128 = 53;
+    /// Raw accessibility value (iOS AX 5059): batched inside `AXUIElementCopyMultipleAttributeValues`,
+    /// unlike [`VALUE`] (53) which triggers an unbatched per-element IPC fetch
+    pub const RAW_VALUE: i128 = 54;
     /// XCUIElementType
     pub const AUTOMATION_TYPE: i128 = 61;
     pub const IS_REMOTE: i128 = 66;
@@ -41,23 +44,24 @@ pub mod attr {
     /// keyboard's own language (`"space"` for English even on a Chinese-locale phone, `"空格键"` for Simplified Pinyin)
     pub const USER_INPUT_LABELS: i128 = 87;
 
-    /// What a walk asks of each element
-    pub const WALK: [i64; 12] = [
+    /// What a walk asks of each element: batch-pure attributes that avoid unbatched per-node IPC fetches
+    /// (`ENABLED`/27, `FOCUSED`/28, `VISIBLE`/32, `VALUE`/53, and unconditional `NAVIGATION_ORDER`/9).
+    /// `enabled`, `selected`, and `focused` are derived from batched `TRAITS`/77, value comes from batched
+    /// `RAW_VALUE`/54, and `NAVIGATION_ORDER`/9 is queried lazily only when `CHILDREN`/8 is empty on a root
+    /// or remote/web container.
+    pub const WALK: [i64; 8] = [
         CHILDREN as i64,
-        NAVIGATION_ORDER as i64,
         FRAME as i64,
         IDENTIFIER as i64,
-        ENABLED as i64,
-        FOCUSED as i64,
-        VISIBLE as i64,
         LABEL as i64,
         PLACEHOLDER as i64,
-        VALUE as i64,
+        RAW_VALUE as i64,
         AUTOMATION_TYPE as i64,
         TRAITS as i64,
     ];
 
-    /// What a single-element typing-field query asks: [`WALK`] without children, plus selection range/text
+    /// What a single-element typing-field query asks: includes explicit input-state flags (`ENABLED`, `FOCUSED`,
+    /// `VISIBLE`, `VALUE`) plus selection range/text (without children)
     pub const TYPING_FIELD: [i64; 12] = [
         FRAME as i64,
         IDENTIFIER as i64,
@@ -84,15 +88,14 @@ pub mod attr {
         USER_INPUT_LABELS as i64,
     ];
 
-    /// What an overlay walk asks of each element (SpringBoard overlays never need input-state flags)
-    pub const OVERLAY: [i64; 9] = [
+    /// What an overlay walk asks of each element (batch-pure; SpringBoard overlays never need input-state flags)
+    pub const OVERLAY: [i64; 8] = [
         CHILDREN as i64,
-        NAVIGATION_ORDER as i64,
         FRAME as i64,
         IDENTIFIER as i64,
         LABEL as i64,
         PLACEHOLDER as i64,
-        VALUE as i64,
+        RAW_VALUE as i64,
         AUTOMATION_TYPE as i64,
         TRAITS as i64,
     ];
@@ -103,8 +106,10 @@ pub mod trait_bit {
     pub const BUTTON: u64 = 1;
     pub const LINK: u64 = 1 << 1;
     pub const IMAGE: u64 = 1 << 2;
+    pub const SELECTED: u64 = 1 << 3;
     pub const KEYBOARD_KEY: u64 = 1 << 5;
     pub const STATIC_TEXT: u64 = 1 << 6;
+    pub const NOT_ENABLED: u64 = 1 << 8;
     pub const SEARCH_FIELD: u64 = 1 << 10;
     pub const ADJUSTABLE: u64 = 1 << 12;
     /// Reverse-engineered `remoteAXService` protocol index: header trait bit (kept intentionally as protocol documentation)
@@ -208,6 +213,11 @@ pub fn element(
 ) -> (Element, Vec<ObjectRef>) {
     let mut e = Element { object, parent, depth, enabled: true, visible: true, ..Element::default() };
     let mut attributed_label: Option<&Obj> = None;
+    let mut raw_value: Option<&Obj> = None;
+    let mut saw_traits = false;
+    let mut saw_enabled = false;
+    let mut saw_selected = false;
+    let mut saw_focused = false;
     let mut nav_order: Option<&[Obj]> = None;
     let mut children: Option<&[Obj]> = None;
 
@@ -218,6 +228,7 @@ pub fn element(
                 attr::LABEL => e.label = text(Some(v)),
                 attr::ATTRIBUTED_LABEL => attributed_label = Some(v),
                 attr::VALUE => e.value = text(Some(v)),
+                attr::RAW_VALUE => raw_value = Some(v),
                 attr::IDENTIFIER => e.identifier = text(Some(v)),
                 attr::PLACEHOLDER => e.placeholder = text(Some(v)),
                 attr::FRAME => {
@@ -238,6 +249,7 @@ pub fn element(
                 attr::TRAITS => {
                     if let Some(i) = v.as_int() {
                         e.traits = i as u64;
+                        saw_traits = true;
                     }
                 }
                 attr::IS_ELEMENT => {
@@ -248,16 +260,19 @@ pub fn element(
                 attr::ENABLED => {
                     if let Some(b) = v.as_bool() {
                         e.enabled = b;
+                        saw_enabled = true;
                     }
                 }
                 attr::SELECTED => {
                     if let Some(b) = v.as_bool() {
                         e.selected = b;
+                        saw_selected = true;
                     }
                 }
                 attr::FOCUSED => {
                     if let Some(b) = v.as_bool() {
                         e.focused = b;
+                        saw_focused = true;
                     }
                 }
                 attr::VISIBLE => {
@@ -291,6 +306,21 @@ pub fn element(
     }
     if e.label.is_empty() && attributed_label.is_some() {
         e.label = text(attributed_label);
+    }
+    if e.value.is_empty() && raw_value.is_some() {
+        e.value = text(raw_value);
+    }
+    // Derive boolean state from batched `TRAITS` whenever the corresponding unbatched attribute was not requested.
+    if saw_traits {
+        if !saw_enabled {
+            e.enabled = (e.traits & trait_bit::NOT_ENABLED) == 0;
+        }
+        if !saw_selected {
+            e.selected = (e.traits & trait_bit::SELECTED) != 0;
+        }
+        if !saw_focused {
+            e.focused = (e.traits & trait_bit::IS_EDITING) != 0;
+        }
     }
     // Some apps carry the value in the identifier (Calculator's display: "StandardInputView;value:144")
     if let Some((name, v)) = e.identifier.split_once(";value:")
@@ -523,5 +553,88 @@ mod tests {
         // NSNotFound is ignored
         let (nf, _) = element(None, &attrs(vec![(attr::SELECTED_TEXT_RANGE, ns_range(2147483647, 0))]), None, 0);
         assert_eq!(nf.selected_range, None);
+    }
+
+    #[test]
+    fn traits_bitmask_derives_enabled_selected_and_focused_with_explicit_override() {
+        // Disabled & selected button derived purely from batched TRAITS (no ENABLED/SELECTED/FOCUSED attrs)
+        let (disabled_sel, _) = element(
+            None,
+            &attrs(vec![(
+                attr::TRAITS,
+                Obj::Int((trait_bit::BUTTON | trait_bit::NOT_ENABLED | trait_bit::SELECTED) as i128),
+            )]),
+            None,
+            0,
+        );
+        assert!(!disabled_sel.enabled);
+        assert!(disabled_sel.selected);
+        assert!(!disabled_sel.focused);
+        assert!(disabled_sel.visible);
+
+        // SearchField (1 << 10) must NOT be confused with Selected (1 << 3); IS_EDITING (1 << 21) derives focused
+        let (search_editing, _) = element(
+            None,
+            &attrs(vec![(
+                attr::TRAITS,
+                Obj::Int((trait_bit::SEARCH_FIELD | trait_bit::TEXT_FIELD | trait_bit::IS_EDITING) as i128),
+            )]),
+            None,
+            0,
+        );
+        assert!(search_editing.enabled);
+        assert!(!search_editing.selected);
+        assert!(search_editing.focused);
+
+        // Explicit ENABLED / SELECTED / FOCUSED attributes override traits (e.g., TYPING_FIELD / pushed treeDump)
+        let (explicit, _) = element(
+            None,
+            &attrs(vec![
+                (
+                    attr::TRAITS,
+                    Obj::Int((trait_bit::NOT_ENABLED | trait_bit::SELECTED | trait_bit::IS_EDITING) as i128),
+                ),
+                (attr::ENABLED, Obj::Bool(true)),
+                (attr::SELECTED, Obj::Bool(false)),
+                (attr::FOCUSED, Obj::Bool(false)),
+                (attr::VISIBLE, Obj::Bool(false)),
+            ]),
+            None,
+            0,
+        );
+        assert!(explicit.enabled);
+        assert!(!explicit.selected);
+        assert!(!explicit.focused);
+        assert!(!explicit.visible);
+    }
+
+    #[test]
+    fn raw_value_populates_value_and_typing_field_remains_unchanged() {
+        let (from_raw, _) = element(None, &attrs(vec![(attr::RAW_VALUE, Obj::Str("On".into()))]), None, 0);
+        assert_eq!(from_raw.value, "On");
+
+        let (from_raw_int, _) = element(None, &attrs(vec![(attr::RAW_VALUE, Obj::Int(1))]), None, 0);
+        assert_eq!(from_raw_int.value, "1");
+
+        // Explicit VALUE takes precedence over RAW_VALUE when both are present
+        let (prefer_value, _) = element(
+            None,
+            &attrs(vec![(attr::VALUE, Obj::Str("formatted".into())), (attr::RAW_VALUE, Obj::Str("raw".into()))]),
+            None,
+            0,
+        );
+        assert_eq!(prefer_value.value, "formatted");
+
+        // WALK is batch-pure (no unbatched ENABLED/FOCUSED/VISIBLE/VALUE/NAVIGATION_ORDER) while TYPING_FIELD keeps them
+        for dropped in [attr::NAVIGATION_ORDER, attr::ENABLED, attr::FOCUSED, attr::VISIBLE, attr::VALUE] {
+            assert!(!attr::WALK.contains(&(dropped as i64)), "WALK must not request unbatched attr {dropped}");
+        }
+        assert!(attr::WALK.contains(&(attr::RAW_VALUE as i64)));
+        assert!(attr::WALK.contains(&(attr::TRAITS as i64)));
+        for kept in
+            [attr::ENABLED, attr::FOCUSED, attr::VISIBLE, attr::VALUE, attr::SELECTED_TEXT_RANGE, attr::SELECTED_TEXT]
+        {
+            assert!(attr::TYPING_FIELD.contains(&(kept as i64)), "TYPING_FIELD must preserve attr {kept}");
+        }
     }
 }
