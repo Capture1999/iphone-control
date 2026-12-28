@@ -594,9 +594,9 @@ impl ScrollSettleOps for MockScrollSettleOps {
         self.overlay_result.take().or(Some(tree))
     }
 
-    async fn read_full_tree(&mut self) -> Option<Tree> {
+    async fn read_full_tree(&mut self) -> crate::error::Result<Tree> {
         self.events.push("read_full_tree");
-        self.full_reads.pop_front().flatten()
+        self.full_reads.pop_front().flatten().ok_or_else(|| Error::from("mock full read failed"))
     }
 }
 
@@ -617,9 +617,9 @@ impl ScrollSettleOps for FailingOverlayOps {
         None
     }
 
-    async fn read_full_tree(&mut self) -> Option<Tree> {
+    async fn read_full_tree(&mut self) -> crate::error::Result<Tree> {
         self.events.push("read_full_tree");
-        self.full_reads.pop_front().flatten()
+        self.full_reads.pop_front().flatten().ok_or_else(|| Error::from("mock full read failed"))
     }
 }
 
@@ -653,62 +653,102 @@ async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_
             full_reads: Default::default(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(out.verify_foreground, "fast path must ask check_tap_target_context to verify frontmost PID");
+        let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+            settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready on AtRest + attach_overlays");
+        };
+        assert!(verify_foreground, "fast path must ask check_tap_target_context to verify frontmost PID");
         assert_eq!(ops.events, vec!["probe_single", "attach_overlays"]);
-        let target = elements::find_matching(&out.tree.elements, sel)[0];
+        let target = elements::find_matching(&tree.elements, sel)[0];
         assert!(
-            matches!(out.tree.tap_point(target), TapPoint::Covered { .. }),
+            matches!(tree.tap_point(target), TapPoint::Covered { .. }),
             "mandatory overlay check must surface covering alert"
         );
     }
 
-    // 2. Native single-probe Fallback (creeping list 850 -> 846 -> 831 -> 831): falls back immediately to full tree
+    // 2. Native single-probe Changed (creeping list 850 -> 846 -> 831 -> 831): falls back immediately to full tree
     //    reads (which include overlays), continues until settled, and skips redundant `attach_overlays`.
     {
         let mut ops = MockScrollSettleOps {
-            probe_result: SingleProbe::Fallback,
+            probe_result: SingleProbe::Changed,
             overlay_result: None,
             full_reads: [Some(settings_at(846.0)), Some(settings_at(831.0)), Some(settings_at(831.0))].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(850.0), false, true, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(!out.verify_foreground, "fresh full tree already confirmed foreground");
+        let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+            settle_scrolled_target(settings_at(850.0), false, true, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready after creeping list settled");
+        };
+        assert!(!verify_foreground, "fresh full tree already confirmed foreground");
         assert_eq!(ops.events, vec!["probe_single", "read_full_tree", "read_full_tree", "read_full_tree"]);
-        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(831));
+        assert_eq!(target_place(&tree, sel, 0).map(|(c, _)| c.1), Some(831));
     }
 
-    // 3. Native single-probe Fallback when target actually hadn't moved (e.g. transient ax_element timeout):
+    // 3. Native single-probe Unreadable when target actually hadn't moved (e.g. transient ax_element timeout):
     //    single immediate full read sees 831 == 831 and settles in 1 read, 0 `attach_overlays`.
     {
         let mut ops = MockScrollSettleOps {
-            probe_result: SingleProbe::Fallback,
+            probe_result: SingleProbe::Unreadable,
             overlay_result: None,
             full_reads: [Some(settings_at(831.0)), Some(settings_at(999.0))].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(!out.verify_foreground);
+        let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+            settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready after immediate full read confirmed rest");
+        };
+        assert!(!verify_foreground);
         assert_eq!(ops.events, vec!["probe_single", "read_full_tree"]);
-        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(831));
+        assert_eq!(target_place(&tree, sel, 0).map(|(c, _)| c.1), Some(831));
     }
 
-    // 4. Native single-probe Fallback where first `read_full_tree` fails (`None`), then `attach_overlays` succeeds:
-    //    still attaches overlays and keeps `verify_foreground = true`.
+    // 4a. Native single-probe Changed (confirmed moved or cell reused) where `read_full_tree` fails:
+    //     MUST return `MovedUnreadable` and NEVER call `attach_overlays` on the stale pre-sleep tree!
     {
         let mut ops = MockScrollSettleOps {
-            probe_result: SingleProbe::Fallback,
+            probe_result: SingleProbe::Changed,
             overlay_result: Some(settings_covered_by_alert(831.0)),
             full_reads: [None].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(out.verify_foreground);
+        assert!(
+            matches!(
+                settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await,
+                ScrollSettleOutcome::MovedUnreadable(_)
+            ),
+            "confirmed-moved target with failed full read must refuse stale tree"
+        );
+        assert_eq!(ops.events, vec!["probe_single", "read_full_tree"]);
+    }
+
+    // 4b. Native single-probe Unreadable (couldn't read single element) where `read_full_tree` fails:
+    //     falls back to `attach_overlays` with `verify_foreground = true`; if `attach_overlays` ALSO fails,
+    //     returns `OverlaysUnavailable` without duplicating `read_full_tree`.
+    {
+        let mut ops = MockScrollSettleOps {
+            probe_result: SingleProbe::Unreadable,
+            overlay_result: Some(settings_covered_by_alert(831.0)),
+            full_reads: [None].into(),
+            events: Vec::new(),
+        };
+        let ScrollSettleOutcome::Ready { verify_foreground, .. } =
+            settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready when Unreadable + failed full read still attaches overlays");
+        };
+        assert!(verify_foreground);
         assert_eq!(ops.events, vec!["probe_single", "read_full_tree", "attach_overlays"]);
+
+        let mut both_fail =
+            FailingOverlayOps { probe_result: SingleProbe::Unreadable, full_reads: [None].into(), events: Vec::new() };
+        assert!(matches!(
+            settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut both_fail).await,
+            ScrollSettleOutcome::OverlaysUnavailable(_)
+        ));
+        assert_eq!(both_fail.events, vec!["probe_single", "read_full_tree", "attach_overlays_none"]);
     }
 
     // 5. Native target NOT found after scroll (`target_place == None`): skips rest sleep/probe, still runs mandatory
@@ -721,28 +761,39 @@ async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_
             full_reads: Default::default(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, true, (missing, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(out.verify_foreground);
+        let ScrollSettleOutcome::Ready { verify_foreground, .. } =
+            settle_scrolled_target(settings_at(831.0), false, true, (missing, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready when attaching overlays for missing target");
+        };
+        assert!(verify_foreground);
         assert_eq!(ops.events, vec!["attach_overlays"]);
     }
 
-    // 6. Native `attach_overlays` fails (`None`): falls back to `read_full_tree`; if BOTH fail, `has_overlays == false`.
+    // 6. Native `attach_overlays` fails (`None`): falls back to `read_full_tree`; if BOTH fail, `OverlaysUnavailable`.
     {
         let mut ops = FailingOverlayOps {
             probe_result: SingleProbe::AtRest,
             full_reads: [Some(settings_at(831.0))].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(!out.verify_foreground);
+        let ScrollSettleOutcome::Ready { verify_foreground, .. } =
+            settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready after fallback full read succeeded");
+        };
+        assert!(!verify_foreground);
         assert_eq!(ops.events, vec!["probe_single", "attach_overlays_none", "read_full_tree"]);
 
         let mut both_fail =
             FailingOverlayOps { probe_result: SingleProbe::AtRest, full_reads: [None].into(), events: Vec::new() };
-        let out2 = settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut both_fail).await;
-        assert!(!out2.has_overlays, "must report has_overlays=false when both overlay attachment and full tree fail");
+        assert!(
+            matches!(
+                settle_scrolled_target(settings_at(831.0), false, true, (sel, 0), pace, &mut both_fail).await,
+                ScrollSettleOutcome::OverlaysUnavailable(_)
+            ),
+            "must return OverlaysUnavailable when both overlay attachment and full tree fail"
+        );
         assert_eq!(both_fail.events, vec!["probe_single", "attach_overlays_none", "read_full_tree"]);
     }
 
@@ -755,9 +806,12 @@ async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_
             full_reads: [Some(settings_at(831.0))].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(!out.verify_foreground);
+        let ScrollSettleOutcome::Ready { verify_foreground, .. } =
+            settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready after full target_at_rest read");
+        };
+        assert!(!verify_foreground);
         assert_eq!(ops.events, vec!["read_full_tree"]);
 
         let mut fail_first = MockScrollSettleOps {
@@ -766,9 +820,12 @@ async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_
             full_reads: [None].into(),
             events: Vec::new(),
         };
-        let out_fail = settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut fail_first).await;
-        assert!(out_fail.has_overlays);
-        assert!(out_fail.verify_foreground);
+        let ScrollSettleOutcome::Ready { verify_foreground, .. } =
+            settle_scrolled_target(settings_at(831.0), false, false, (sel, 0), pace, &mut fail_first).await
+        else {
+            panic!("expected Ready after attach_overlays fallback");
+        };
+        assert!(verify_foreground);
         assert_eq!(fail_first.events, vec!["read_full_tree", "attach_overlays"]);
     }
 
@@ -781,11 +838,293 @@ async fn settle_scrolled_target_fast_path_attaches_mandatory_overlays_and_falls_
             full_reads: [Some(settings_at(840.0)), Some(settings_at(840.0))].into(),
             events: Vec::new(),
         };
-        let out = settle_scrolled_target(settings_at(850.0), true, false, (sel, 0), pace, &mut ops).await;
-        assert!(out.has_overlays);
-        assert!(!out.verify_foreground);
+        let ScrollSettleOutcome::Ready { tree, verify_foreground } =
+            settle_scrolled_target(settings_at(850.0), true, false, (sel, 0), pace, &mut ops).await
+        else {
+            panic!("expected Ready on WDA path");
+        };
+        assert!(!verify_foreground);
         assert_eq!(ops.events, vec!["read_full_tree", "read_full_tree"]);
-        assert_eq!(target_place(&out.tree, sel, 0).map(|(c, _)| c.1), Some(840));
+        assert_eq!(target_place(&tree, sel, 0).map(|(c, _)| c.1), Some(840));
+    }
+}
+
+/// Real-wiring `Daemon::tap_element(scroll)` tests over an in-memory DTX `remoteAXService` duplex session
+/// (`Tunnel::attach_test_ax`), exercising production `DaemonScrollSettleOps::probe_single`, `with_overlays_or`,
+/// `ScrollSettleOutcome` error refusal, and `check_tap_target_context`'s `verify_foreground` PID check.
+#[tokio::test]
+async fn tap_element_scroll_real_wiring_verifies_probe_foreground_and_overlay_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ictl_device::ax::{TestAxFrontmost, TestAxNode};
+
+    const APP_PID: i64 = 50;
+    const SB_PID: i64 = 39;
+
+    fn make_native_daemon(tag: &str) -> (crate::core::tests::TestDaemon, Arc<AtomicUsize>) {
+        let d = crate::core::tests::test_daemon(tag);
+        let rot_calls = Arc::new(AtomicUsize::new(0));
+        let rot_calls_hook = rot_calls.clone();
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(move || {
+            rot_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Some(Rotation::Portrait)
+        }));
+        (d, rot_calls)
+    }
+
+    fn seed_native_inner(g: &mut Inner, tunnel: ictl_device::Tunnel) {
+        let ep = ictl_device::Endpoint {
+            udid: "NATIVE-SCROLL-TEST".into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+        g.persisted.record_screen(&ep.udid, ScreenSize { width: 440.0, height: 956.0 });
+        g.session.tunnel = Some(tunnel);
+        // Initial cached screen before scrolling has no target row so `tap_element` enters the scroll loop once.
+        let initial_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="设置" label="设置" x="0" y="0" width="440" height="956"><XCUIElementTypeButton type="XCUIElementTypeButton" name="飞行模式" label="飞行模式" x="20" y="100" width="400" height="51"/></XCUIElementTypeApplication>"#;
+        let mut initial = elements::parse_tree(initial_xml, ScreenSize { width: 440.0, height: 956.0 });
+        initial.app_pid = Some(APP_PID);
+        g.cache.elements = Some((Instant::now(), initial));
+    }
+
+    fn scrolled_hit() -> (Tree, ictl_device::ax::AxScreen) {
+        let mut tree = settings_at(831.0);
+        tree.app_pid = Some(APP_PID);
+        let screen = ax_screen_with_rows(
+            APP_PID,
+            &[
+                (APP_PID, 10, "SOS紧急联络", Some((20.0, 753.5, 400.0, 51.0))),
+                (APP_PID, 11, "隐私与安全", Some((20.0, 805.5, 400.0, 51.0))),
+                (APP_PID, 12, "钱包与Apple Pay", Some((20.0, 891.5, 400.0, 51.0))),
+            ],
+        );
+        (tree, screen)
+    }
+
+    fn tap_privacy_scroll<'a>(selector: &'a crate::protocol::ElementSelector) -> TapTarget<'a> {
+        TapTarget {
+            text: "隐私与安全",
+            index: 0,
+            max_age: Duration::from_secs(60),
+            scroll: Some(crate::protocol::ScrollSearch { down: true, max: 2 }),
+            selector,
+            sensitive_guard: TapSensitive::Exempt(ictl_tasks::SensitivePermit::test_permit()),
+        }
+    }
+
+    let empty_sel = crate::protocol::ElementSelector::default();
+    let app_root = ictl_ax::ObjectRef { pid: APP_PID, id: 1, is_app: true };
+    let sb_root = ictl_ax::ObjectRef { pid: SB_PID, id: 1, is_app: true };
+    let other_row = ictl_ax::ObjectRef { pid: APP_PID, id: 12, is_app: false };
+
+    // 1. Kills mutation dropping `verify_foreground` in `tap_element`:
+    //    `probe_single` confirms target at rest -> `with_overlays_or` reuses pre-sleep tree with `verify_foreground = true`
+    //    -> `check_tap_target_context` runs real `t.ax_frontmost_pid`, sees PID 999 != 50, and refuses with ForegroundChanged.
+    {
+        let (d, rot_calls) = make_native_daemon("scroll-wire-verify-fg");
+        let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let srv = tunnel
+            .attach_test_ax(
+                Some(SB_PID),
+                || TestAxFrontmost::Ok(ictl_ax::ObjectRef { pid: 999, id: 1, is_app: true }),
+                move |obj| match (obj.pid, obj.id) {
+                    (APP_PID, 11) => Some(TestAxNode {
+                        object: obj,
+                        label: "隐私与安全".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 9,
+                        frame: Some((20.0, 805.5, 400.0, 51.0)),
+                        children: Vec::new(),
+                    }),
+                    (SB_PID, 1) => Some(TestAxNode {
+                        object: sb_root,
+                        label: "SpringBoard".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 2,
+                        frame: Some((0.0, 0.0, 440.0, 956.0)),
+                        children: Vec::new(),
+                    }),
+                    _ => None,
+                },
+            )
+            .await;
+        let (tree, screen) = scrolled_hit();
+        d.test_search_scroll.lock().unwrap().push_back(Ok((tree, Some(screen))));
+        let mut g = d.inner.lock().await;
+        seed_native_inner(&mut g, tunnel);
+
+        let res =
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+                .await
+                .expect("foreground switch must return Done(drift, true), not proceed to HID");
+        match res {
+            TapResult::Done((msg, true)) => {
+                assert!(msg.contains("foreground app changed"), "expected ForegroundChanged message, got: {msg}");
+            }
+            TapResult::Done((msg, false)) => panic!("must not report tapped: {msg}"),
+            TapResult::Ask(_) => panic!("unexpected sensitive prompt"),
+        }
+        assert_eq!(rot_calls.load(Ordering::SeqCst), 1, "check_tap_target_context ran concurrently with rotation");
+        srv.abort();
+    }
+
+    // 2. Kills mutation where `DaemonScrollSettleOps::probe_single` ignores `unchanged_exact`:
+    //    `ax_element` returns the row shifted by 1.0 pt (`y = 804.5` vs `805.5`) -> real `probe_single` returns
+    //    `SingleProbe::Changed` -> `read_full_tree` reads fresh AX tree where the target scrolled off-screen ->
+    //    `tap_element` returns Done("Not found...", true) instead of tapping the stale position.
+    {
+        let (d, rot_calls) = make_native_daemon("scroll-wire-probe-moved");
+        let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let srv = tunnel
+            .attach_test_ax(
+                Some(SB_PID),
+                move || TestAxFrontmost::Ok(app_root),
+                move |obj| match (obj.pid, obj.id) {
+                    (APP_PID, 11) => Some(TestAxNode {
+                        object: obj,
+                        label: "隐私与安全".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 9,
+                        frame: Some((20.0, 804.5, 400.0, 51.0)), // 1 pt creep!
+                        children: Vec::new(),
+                    }),
+                    (APP_PID, 1) => Some(TestAxNode {
+                        object: app_root,
+                        label: "设置".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 2,
+                        frame: Some((0.0, 0.0, 440.0, 956.0)),
+                        children: vec![other_row],
+                    }),
+                    (APP_PID, 12) => Some(TestAxNode {
+                        object: other_row,
+                        label: "钱包与Apple Pay".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 9,
+                        frame: Some((20.0, 200.0, 400.0, 51.0)),
+                        children: Vec::new(),
+                    }),
+                    (SB_PID, 1) => Some(TestAxNode {
+                        object: sb_root,
+                        label: "SpringBoard".into(),
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 2,
+                        frame: Some((0.0, 0.0, 440.0, 956.0)),
+                        children: Vec::new(),
+                    }),
+                    _ => None,
+                },
+            )
+            .await;
+        let (tree, screen) = scrolled_hit();
+        d.test_search_scroll.lock().unwrap().push_back(Ok((tree, Some(screen))));
+        let mut g = d.inner.lock().await;
+        seed_native_inner(&mut g, tunnel);
+
+        let res =
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+                .await
+                .expect("moved target re-read must return Not found without attempting HID tap");
+        match res {
+            TapResult::Done((msg, true)) => {
+                assert!(msg.contains("Not found"), "expected Not found after fresh full read, got: {msg}");
+            }
+            TapResult::Done((msg, false)) => panic!("must not report tapped: {msg}"),
+            TapResult::Ask(_) => panic!("unexpected sensitive prompt"),
+        }
+        assert_eq!(rot_calls.load(Ordering::SeqCst), 0, "target disappeared before context check");
+        srv.abort();
+    }
+
+    // 3. Real-wiring `SingleProbe::Changed` (recycled cell at same frame with changed label) + failed `read_full_tree`:
+    //    `FRONTMOST_APP` closes the AX peer so `read_full_tree` fails -> `tap_element` MUST fail preflight with
+    //    `MovedUnreadable` and NEVER attach overlays to or tap the stale pre-sleep tree!
+    {
+        let (d, rot_calls) = make_native_daemon("scroll-wire-changed-unreadable");
+        let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let sb_overlay_calls = Arc::new(AtomicUsize::new(0));
+        let sb_overlay_calls_srv = sb_overlay_calls.clone();
+        let srv = tunnel
+            .attach_test_ax(
+                Some(SB_PID),
+                || TestAxFrontmost::Close,
+                move |obj| match (obj.pid, obj.id) {
+                    (APP_PID, 11) => Some(TestAxNode {
+                        object: obj,
+                        label: "通用".into(), // recycled cell at exact same frame!
+                        identifier: String::new(),
+                        value: String::new(),
+                        xc_type: 9,
+                        frame: Some((20.0, 805.5, 400.0, 51.0)),
+                        children: Vec::new(),
+                    }),
+                    (SB_PID, 1) => {
+                        sb_overlay_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        Some(TestAxNode {
+                            object: sb_root,
+                            label: "SpringBoard".into(),
+                            identifier: String::new(),
+                            value: String::new(),
+                            xc_type: 2,
+                            frame: Some((0.0, 0.0, 440.0, 956.0)),
+                            children: Vec::new(),
+                        })
+                    }
+                    _ => None,
+                },
+            )
+            .await;
+        let (tree, screen) = scrolled_hit();
+        d.test_search_scroll.lock().unwrap().push_back(Ok((tree, Some(screen))));
+        let mut g = d.inner.lock().await;
+        seed_native_inner(&mut g, tunnel);
+
+        let err =
+            ictl_l10n::scope(ictl_l10n::Lang::En, d.tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true))
+                .await
+                .err()
+                .expect("Changed + failed full read must error instead of tapping stale coordinates");
+        assert!(err.to_string().contains("moved or changed after scrolling"), "unexpected error message: {err}");
+        assert_eq!(sb_overlay_calls.load(Ordering::SeqCst), 0, "must not attach overlays onto a provably stale tree");
+        assert_eq!(rot_calls.load(Ordering::SeqCst), 0, "must not reach context check or tap");
+        srv.abort();
+    }
+
+    // 4. Kills mutation ignoring `OverlaysUnavailable` (proceeding with overlay-free tree):
+    //    `search_scroll_with` returns `(tree, None)` so `attach_overlays` returns None, and `Tunnel` has no AX session
+    //    so `read_full_tree` fails -> `tap_element` MUST error before `check_tap_target_context` (`rot_calls == 0`).
+    {
+        let (d, rot_calls) = make_native_daemon("scroll-wire-overlays-unavailable");
+        let (tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let (tree, _) = scrolled_hit();
+        d.test_search_scroll.lock().unwrap().push_back(Ok((tree, None)));
+        let mut g = d.inner.lock().await;
+        seed_native_inner(&mut g, tunnel);
+
+        let err = d
+            .tap_element(&mut g, tap_privacy_scroll(&empty_sel), &mut || true)
+            .await
+            .err()
+            .expect("missing overlays + failed full read must error instead of tapping overlay-free tree");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(rot_calls.load(Ordering::SeqCst), 0, "must never proceed past settle without confirmed overlays");
     }
 }
 
