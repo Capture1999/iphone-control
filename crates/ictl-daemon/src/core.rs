@@ -737,6 +737,16 @@ pub struct Daemon {
 }
 
 #[cfg(test)]
+pub(crate) struct TestWaiting<'a>(&'a Daemon);
+
+#[cfg(test)]
+impl Drop for TestWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
 pub(crate) type TestDoctorEndpointsFn = dyn Fn() -> Result<Vec<Endpoint>, String> + Send + Sync;
 
 #[cfg(test)]
@@ -805,10 +815,49 @@ impl Daemon {
             .with_ax_request_timeout(self.cfg.ax_request_timeout)
     }
 
+    /// Whether any foreground action is currently queued waiting for the device lock.
+    pub(crate) fn has_waiting_action(&self) -> bool {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_waiting_for_test(&self) -> TestWaiting<'_> {
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.give_way.notify_waiters();
+        TestWaiting(self)
+    }
+
+    /// Runs a read-only background WDA HTTP probe `fut`, cancelling ONLY `fut` immediately if a foreground action
+    /// queues up waiting for the device lock (`self.waiting > 0` / `self.give_way`). Returns `None` when yielded so
+    /// callers skip state updates (never counting `unanswered` and never passing empty samples to
+    /// `record_display_sample`).
+    ///
+    /// Both input and return futures are boxed trait objects so callers (`Daemon::online`, `Daemon::xctest_stalled`,
+    /// `Daemon::sample_display_with`) do not add `tokio::select!` or concrete probe future nesting layers to rustc's
+    /// layout query depth on Windows.
+    pub(crate) fn run_unless_waiting<'a, T: 'a>(
+        &'a self,
+        fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<T>> + 'a>> {
+        Box::pin(async move {
+            let action = self.give_way.notified();
+            tokio::pin!(action);
+            action.as_mut().enable();
+            if self.has_waiting_action() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut action => None,
+                v = fut => Some(v),
+            }
+        })
+    }
+
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests
     /// to WDA wait for a quiet moment ([`ictl_protocol::BACKGROUND`], the screen size in `sample_display`)
     pub(crate) fn acting_now(&self, within: Duration) -> bool {
-        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+        self.has_waiting_action()
             || self.last_action.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < within)
     }
 
