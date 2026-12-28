@@ -132,30 +132,42 @@ pub(crate) enum TapResult {
 /// Outcome of probing a single native target element after [`TARGET_REST_GAP`] during scroll-search settling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SingleProbe {
-    /// Target element was read and matched kind, label, name, value, and exact whole-point frame (0-point tolerance):
-    /// the list is at rest; caller still MUST attach SpringBoard overlays before tapping.
+    /// Target element was read and matched object, kind, label, name, value, and exact whole-point frame (0-point
+    /// tolerance): the list is at rest; caller still MUST attach SpringBoard overlays before tapping.
     AtRest,
-    /// Target moved, changed identity (e.g. recycled list cell), disappeared, or probe failed: fall back immediately
-    /// to full tree reads (which include overlays) for this check and any remaining wait iterations.
-    Fallback,
+    /// Target element was read and confirmed to have moved (>= 1 pt) or changed identity (e.g. recycled list cell):
+    /// the pre-sleep tree's coordinates are provably stale. Must obtain a fresh full tree (`read_full_tree`); if that
+    /// fails, refuse to reuse the stale pre-sleep tree instead of tapping old coordinates.
+    Changed,
+    /// Probe could not read the element (gone, transient timeout, or missing tunnel): fall back to `read_full_tree`,
+    /// preserving `main`'s fallback to `attach_overlays` if `read_full_tree` also fails (still requiring overlays).
+    Unreadable,
 }
 
 /// Result of [`settle_scrolled_target`].
-pub(super) struct ScrolledSettle {
-    pub tree: Tree,
-    /// Whether SpringBoard overlays are guaranteed to be present on `tree` (always `true` for WDA, or for native
-    /// once `with_overlays_or` or a full `self.tree` read succeeded).
-    pub has_overlays: bool,
-    /// True when the final native tree reused the pre-sleep app snapshot via `with_overlays_or` instead of a fresh
-    /// full tree walk, so `check_tap_target_context` should verify `ax_frontmost_pid` in parallel with rotation.
-    pub verify_foreground: bool,
+///
+/// The error variants carry no `Tree`, making it structurally impossible for callers (`tap_element`) to proceed with a
+/// provably stale or overlay-free tree.
+#[derive(Debug)]
+pub(super) enum ScrollSettleOutcome {
+    /// Target settled (or fell back to a complete tree) with SpringBoard overlays confirmed present.
+    Ready {
+        tree: Tree,
+        /// True when the final native tree reused the pre-sleep app snapshot via `with_overlays_or` instead of a fresh
+        /// full tree walk, so `check_tap_target_context` must verify `ax_frontmost_pid` in parallel with rotation.
+        verify_foreground: bool,
+    },
+    /// Single-element probe confirmed the target moved or changed identity, and `read_full_tree` failed.
+    MovedUnreadable(crate::error::Error),
+    /// SpringBoard overlays could not be attached and fallback `read_full_tree` also failed.
+    OverlaysUnavailable(crate::error::Error),
 }
 
 /// Injectable I/O operations for [`settle_scrolled_target`] so production code and unit tests share one state machine.
 pub(super) trait ScrollSettleOps {
     fn probe_single(&mut self) -> impl std::future::Future<Output = SingleProbe>;
     fn attach_overlays(&mut self, tree: Tree) -> impl std::future::Future<Output = Option<Tree>>;
-    fn read_full_tree(&mut self) -> impl std::future::Future<Output = Option<Tree>>;
+    fn read_full_tree(&mut self) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
 }
 
 /// Resolves the target element `(sel, index)` in `tree` to its native `(ElementRef, expected_name)` from `screen.app`,
@@ -183,9 +195,11 @@ pub(super) fn single_rest_target(
 /// that single element first (`probe_single`):
 /// - `SingleProbe::AtRest` skips a full app walk and unconditionally runs `attach_overlays` (`with_overlays_or`),
 ///   preventing tapping underneath a system alert while setting `verify_foreground = true` for `check_tap_target_context`.
-/// - `SingleProbe::Fallback` (moved by >=1 pt, recycled cell with changed label/value/name/kind, disappeared, or read
-///   error) immediately falls back to `read_full_tree` (which includes overlays) without an extra sleep and continues
-///   [`target_at_rest`] for any remaining budget.
+/// - `SingleProbe::Changed` (moved by >=1 pt or recycled cell with changed label/value/name/kind/object) immediately
+///   requires a fresh `read_full_tree` (continuing [`target_at_rest`] if still moving); if `read_full_tree` fails,
+///   returns [`ScrollSettleOutcome::MovedUnreadable`] instead of reusing the provably stale pre-sleep tree.
+/// - `SingleProbe::Unreadable` (probe timed out or element missing) immediately falls back to `read_full_tree` and,
+///   only if that also fails, attaches overlays onto the last tree before returning.
 pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
     mut tree: Tree,
     mut has_overlays: bool,
@@ -193,9 +207,10 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
     (sel, index): (elements::Selector<'_>, usize),
     (gap, max): (Duration, Duration),
     ops: &mut Ops,
-) -> ScrolledSettle {
+) -> ScrollSettleOutcome {
     let started_overlay_free = !has_overlays;
     let mut full_tree_read = false;
+    let mut read_err: Option<crate::error::Error> = None;
     if let Some(was) = target_place(&tree, sel, index) {
         if can_probe_single {
             let t0 = Instant::now();
@@ -203,8 +218,8 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                 tokio::time::sleep(gap).await;
                 match ops.probe_single().await {
                     SingleProbe::AtRest => {}
-                    SingleProbe::Fallback => {
-                        if let Some(next) = ops.read_full_tree().await {
+                    probe @ (SingleProbe::Changed | SingleProbe::Unreadable) => match ops.read_full_tree().await {
+                        Ok(next) => {
                             has_overlays = true;
                             full_tree_read = true;
                             let still = target_place(&next, sel, index) == Some(was);
@@ -213,20 +228,31 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
                                 let remaining = max.saturating_sub(t0.elapsed());
                                 if !remaining.is_zero() {
                                     tree = target_at_rest(tree, (sel, index), (gap, remaining), async || {
-                                        ops.read_full_tree().await
+                                        ops.read_full_tree().await.ok()
                                     })
                                     .await;
                                 }
                             }
                         }
-                    }
+                        Err(e) if probe == SingleProbe::Changed => {
+                            return ScrollSettleOutcome::MovedUnreadable(e);
+                        }
+                        Err(e) => {
+                            read_err = Some(e);
+                        }
+                    },
                 }
             }
         } else {
-            tree = target_at_rest(tree, (sel, index), (gap, max), async || {
-                let next = ops.read_full_tree().await?;
-                full_tree_read = true;
-                Some(next)
+            tree = target_at_rest(tree, (sel, index), (gap, max), async || match ops.read_full_tree().await {
+                Ok(next) => {
+                    full_tree_read = true;
+                    Some(next)
+                }
+                Err(e) => {
+                    read_err = Some(e);
+                    None
+                }
             })
             .await;
             if full_tree_read {
@@ -237,14 +263,19 @@ pub(super) async fn settle_scrolled_target<Ops: ScrollSettleOps>(
     if !has_overlays {
         if let Some(updated) = ops.attach_overlays(tree.clone()).await {
             tree = updated;
-            has_overlays = true;
-        } else if let Some(full) = ops.read_full_tree().await {
-            tree = full;
-            has_overlays = true;
-            full_tree_read = true;
+        } else if let Some(err) = read_err {
+            return ScrollSettleOutcome::OverlaysUnavailable(err);
+        } else {
+            match ops.read_full_tree().await {
+                Ok(full) => {
+                    tree = full;
+                    full_tree_read = true;
+                }
+                Err(e) => return ScrollSettleOutcome::OverlaysUnavailable(e),
+            }
         }
     }
-    ScrolledSettle { tree, has_overlays, verify_foreground: started_overlay_free && !full_tree_read }
+    ScrollSettleOutcome::Ready { tree, verify_foreground: started_overlay_free && !full_tree_read }
 }
 
 /// Runs the native `ax_frontmost_pid` tunnel probe (when `check_pid`) and SpringBoard lockdown `interface_rotation`
@@ -271,11 +302,12 @@ struct DaemonScrollSettleOps<'a> {
 impl ScrollSettleOps for DaemonScrollSettleOps<'_> {
     async fn probe_single(&mut self) -> SingleProbe {
         let Some((ref k, ref expected_name)) = self.single_target else {
-            return SingleProbe::Fallback;
+            return SingleProbe::Unreadable;
         };
         match self.daemon.ax_element(self.g, k.object).await {
             Some(fresh) if k.unchanged_exact(expected_name, &fresh) => SingleProbe::AtRest,
-            _ => SingleProbe::Fallback,
+            Some(_) => SingleProbe::Changed,
+            None => SingleProbe::Unreadable,
         }
     }
 
@@ -288,8 +320,8 @@ impl ScrollSettleOps for DaemonScrollSettleOps<'_> {
         Some(updated)
     }
 
-    async fn read_full_tree(&mut self) -> Option<Tree> {
-        Box::pin(self.daemon.tree(self.g, Duration::ZERO)).await.ok()
+    async fn read_full_tree(&mut self) -> crate::error::Result<Tree> {
+        Box::pin(self.daemon.tree(self.g, Duration::ZERO)).await
     }
 }
 
@@ -304,6 +336,10 @@ impl Daemon {
         x: Option<f64>,
         overlays: bool,
     ) -> crate::error::Result<(Tree, Option<ictl_device::ax::AxScreen>)> {
+        #[cfg(test)]
+        if let Some(next) = self.test_search_scroll.lock().unwrap_or_else(|p| p.into_inner()).pop_front() {
+            return next;
+        }
         let screen = self.screen(g).await.map_err(Error::preflight)?;
         let (mut from, mut to) = search_stroke(screen.width, screen.height, down);
         if let Some(x) = x {
@@ -423,7 +459,7 @@ impl Daemon {
                 .and_then(|s| single_rest_target(&tree, s, sel, index));
             let can_probe_single = single_target.is_some();
             let mut ops = DaemonScrollSettleOps { daemon: self, g, single_target, last_screen };
-            let settled = Box::pin(settle_scrolled_target(
+            match Box::pin(settle_scrolled_target(
                 tree,
                 !native_overlay_free,
                 can_probe_single,
@@ -431,14 +467,22 @@ impl Daemon {
                 (TARGET_REST_GAP, TARGET_REST_MAX),
                 &mut ops,
             ))
-            .await;
-            tree = if settled.has_overlays {
-                settled.tree
-            } else {
-                // Never proceed with an overlay-free native tree if both `with_overlays_or` and fallback `tree()` failed.
-                self.tree(g, Duration::ZERO).await.map_err(Error::preflight)?
-            };
-            verify_foreground = settled.verify_foreground;
+            .await
+            {
+                ScrollSettleOutcome::Ready { tree: settled_tree, verify_foreground: vf } => {
+                    tree = settled_tree;
+                    verify_foreground = vf;
+                }
+                ScrollSettleOutcome::MovedUnreadable(e) => {
+                    return Err(Error::preflight(ictl_l10n::trf!(
+                        "滚动后目标位置或内容已变化，重新读界面失败，没有点击；请先查看屏幕：{e}",
+                        "The target moved or changed after scrolling and re-reading the screen failed, not tapped; inspect the screen first: {e}"
+                    )));
+                }
+                ScrollSettleOutcome::OverlaysUnavailable(e) => {
+                    return Err(Error::preflight(e));
+                }
+            }
         }
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
