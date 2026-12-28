@@ -88,17 +88,8 @@ pub mod attr {
         USER_INPUT_LABELS as i64,
     ];
 
-    /// What an overlay walk asks of each element (batch-pure; SpringBoard overlays never need input-state flags)
-    pub const OVERLAY: [i64; 8] = [
-        CHILDREN as i64,
-        FRAME as i64,
-        IDENTIFIER as i64,
-        LABEL as i64,
-        PLACEHOLDER as i64,
-        RAW_VALUE as i64,
-        AUTOMATION_TYPE as i64,
-        TRAITS as i64,
-    ];
+    /// What an overlay walk asks of each element (same batch-pure set as [`WALK`])
+    pub const OVERLAY: [i64; 8] = WALK;
 }
 
 /// UIAccessibilityTraits bits, private ones included (observed on iOS 27)
@@ -121,6 +112,9 @@ pub mod trait_bit {
     pub const IS_EDITING: u64 = 1 << 21;
     /// SpringBoard's status bar items
     pub const STATUS_BAR: u64 = 1 << 23;
+    /// Tab bar buttons (`UITabBarButton`, private `kAXTabButtonTrait`; observed on iPhone16,2 iOS 27.3).
+    /// Unbatched `VALUE` (53) synthesizes `0`/`1` from [`SELECTED`] for these, whereas batched `RAW_VALUE` (54) omits it.
+    pub const TAB_BUTTON: u64 = 1 << 28;
     /// A view showing another process's elements, which come right after it with frames relative to it
     pub const REMOTE_HOST: u64 = 1 << 34;
     pub const SWITCH: u64 = 1 << 53;
@@ -214,6 +208,7 @@ pub fn element(
     let mut e = Element { object, parent, depth, enabled: true, visible: true, ..Element::default() };
     let mut attributed_label: Option<&Obj> = None;
     let mut raw_value: Option<&Obj> = None;
+    let mut saw_value = false;
     let mut saw_traits = false;
     let mut saw_enabled = false;
     let mut saw_selected = false;
@@ -227,7 +222,10 @@ pub fn element(
             match k {
                 attr::LABEL => e.label = text(Some(v)),
                 attr::ATTRIBUTED_LABEL => attributed_label = Some(v),
-                attr::VALUE => e.value = text(Some(v)),
+                attr::VALUE => {
+                    e.value = text(Some(v));
+                    saw_value = true;
+                }
                 attr::RAW_VALUE => raw_value = Some(v),
                 attr::IDENTIFIER => e.identifier = text(Some(v)),
                 attr::PLACEHOLDER => e.placeholder = text(Some(v)),
@@ -307,7 +305,7 @@ pub fn element(
     if e.label.is_empty() && attributed_label.is_some() {
         e.label = text(attributed_label);
     }
-    if e.value.is_empty() && raw_value.is_some() {
+    if !saw_value && raw_value.is_some() {
         e.value = text(raw_value);
     }
     // Derive boolean state from batched `TRAITS` whenever the corresponding unbatched attribute was not requested.
@@ -320,6 +318,15 @@ pub fn element(
         }
         if !saw_focused {
             e.focused = (e.traits & trait_bit::IS_EDITING) != 0;
+        }
+        // Unbatched `VALUE` (53) synthesizes `0`/`1` on tab bar buttons (`TAB_BUTTON`, 1 << 28) and `1` on selected
+        // buttons (e.g. `UISegmentedControl` segments), whereas batched `RAW_VALUE` (54) omits those values.
+        if !saw_value && e.value.is_empty() {
+            if e.traits & trait_bit::TAB_BUTTON != 0 {
+                e.value = if e.selected { "1" } else { "0" }.to_owned();
+            } else if e.selected && e.traits & trait_bit::BUTTON != 0 {
+                e.value = "1".to_owned();
+            }
         }
     }
     // Some apps carry the value in the identifier (Calculator's display: "StandardInputView;value:144")
@@ -616,7 +623,7 @@ mod tests {
         let (from_raw_int, _) = element(None, &attrs(vec![(attr::RAW_VALUE, Obj::Int(1))]), None, 0);
         assert_eq!(from_raw_int.value, "1");
 
-        // Explicit VALUE takes precedence over RAW_VALUE when both are present
+        // Explicit VALUE takes precedence over RAW_VALUE when both are present (including explicit empty VALUE)
         let (prefer_value, _) = element(
             None,
             &attrs(vec![(attr::VALUE, Obj::Str("formatted".into())), (attr::RAW_VALUE, Obj::Str("raw".into()))]),
@@ -625,7 +632,82 @@ mod tests {
         );
         assert_eq!(prefer_value.value, "formatted");
 
+        let (prefer_empty_value, _) = element(
+            None,
+            &attrs(vec![(attr::VALUE, Obj::Str(String::new())), (attr::RAW_VALUE, Obj::Str("raw".into()))]),
+            None,
+            0,
+        );
+        assert_eq!(prefer_empty_value.value, "");
+
+        // Non-finite RAW_VALUE (observed on UIKit date-picker labels on iOS 27.3) becomes empty string
+        let (nan_raw, _) = element(None, &attrs(vec![(attr::RAW_VALUE, Obj::Real(f64::NAN))]), None, 0);
+        assert_eq!(nan_raw.value, "");
+
+        // TabBar buttons (`TAB_BUTTON`, 1 << 28) synthesize "0"/"1" when explicit VALUE is absent and RAW_VALUE is empty
+        let (tab_off, _) = element(
+            None,
+            &attrs(vec![(attr::TRAITS, Obj::Int((trait_bit::BUTTON | trait_bit::TAB_BUTTON) as i128))]),
+            None,
+            0,
+        );
+        assert_eq!(tab_off.value, "0");
+        assert!(!tab_off.selected);
+
+        let (tab_on, _) = element(
+            None,
+            &attrs(vec![(
+                attr::TRAITS,
+                Obj::Int((trait_bit::BUTTON | trait_bit::TAB_BUTTON | trait_bit::SELECTED) as i128),
+            )]),
+            None,
+            0,
+        );
+        assert_eq!(tab_on.value, "1");
+        assert!(tab_on.selected);
+
+        // Selected non-tab Button (e.g. UISegmentedControl segment with empty RAW_VALUE) synthesizes "1",
+        // while a non-Button selected row (e.g. Auto-Lock checkmark) stays empty and non-empty RAW_VALUE / explicit VALUE win.
+        let (seg_on, _) = element(
+            None,
+            &attrs(vec![
+                (attr::TRAITS, Obj::Int((trait_bit::BUTTON | trait_bit::SELECTED) as i128)),
+                (attr::RAW_VALUE, Obj::Str(String::new())),
+            ]),
+            None,
+            0,
+        );
+        assert_eq!(seg_on.value, "1");
+
+        let (checkmark_row, _) =
+            element(None, &attrs(vec![(attr::TRAITS, Obj::Int(trait_bit::SELECTED as i128))]), None, 0);
+        assert!(checkmark_row.selected);
+        assert_eq!(checkmark_row.value, "");
+
+        let (tab_with_raw, _) = element(
+            None,
+            &attrs(vec![
+                (attr::TRAITS, Obj::Int((trait_bit::BUTTON | trait_bit::TAB_BUTTON | trait_bit::SELECTED) as i128)),
+                (attr::RAW_VALUE, Obj::Str("custom".into())),
+            ]),
+            None,
+            0,
+        );
+        assert_eq!(tab_with_raw.value, "custom");
+
+        let (tab_explicit_empty, _) = element(
+            None,
+            &attrs(vec![
+                (attr::TRAITS, Obj::Int((trait_bit::BUTTON | trait_bit::TAB_BUTTON | trait_bit::SELECTED) as i128)),
+                (attr::VALUE, Obj::Str(String::new())),
+            ]),
+            None,
+            0,
+        );
+        assert_eq!(tab_explicit_empty.value, "");
+
         // WALK is batch-pure (no unbatched ENABLED/FOCUSED/VISIBLE/VALUE/NAVIGATION_ORDER) while TYPING_FIELD keeps them
+        assert_eq!(attr::OVERLAY, attr::WALK);
         for dropped in [attr::NAVIGATION_ORDER, attr::ENABLED, attr::FOCUSED, attr::VISIBLE, attr::VALUE] {
             assert!(!attr::WALK.contains(&(dropped as i64)), "WALK must not request unbatched attr {dropped}");
         }
