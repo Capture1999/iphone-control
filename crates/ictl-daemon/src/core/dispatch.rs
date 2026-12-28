@@ -42,7 +42,9 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if ctx.task.is_some()
-            && (req.is_device_action() || ictl_tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && (req.is_device_action()
+                || ictl_tasks::observes(&req)
+                || matches!(req, Request::ElementAt { .. } | Request::Resign { .. }))
             && ctx.expect_endpoint.is_none()
         {
             ctx.expect_endpoint = Some(self.endpoint_id());

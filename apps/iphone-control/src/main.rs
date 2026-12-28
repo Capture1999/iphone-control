@@ -635,6 +635,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
         }
         Command::ElementAt { x, y, json } => {
+            validate_element_at_coords(x, y)?;
             let resp = client::ask(&cli.socket, Request::ElementAt { x, y }).await?;
             match resp {
                 ictl_protocol::Response::Text { text, data, .. } => {
@@ -681,6 +682,14 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         }
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
+}
+
+/// Rejects `NaN`/`inf` CLI coordinates before JSON serialization turns them into `null`.
+fn validate_element_at_coords(x: f64, y: f64) -> anyhow::Result<()> {
+    if !x.is_finite() || !y.is_finite() {
+        bail!("{}", ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers"));
+    }
+    Ok(())
 }
 
 async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<()> {
@@ -904,6 +913,10 @@ mod tests {
             &[],
         ] {
             assert!(!prints(args), "{args:?}");
+        }
+        assert!(super::validate_element_at_coords(0.0, 200.5).is_ok());
+        for (x, y) in [(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            assert!(super::validate_element_at_coords(x, y).is_err(), "({x}, {y}) must fail");
         }
     }
 

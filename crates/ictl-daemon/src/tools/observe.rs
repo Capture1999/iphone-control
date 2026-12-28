@@ -110,7 +110,11 @@ impl Daemon {
     }
 
     /// Element on top at screen point `(x, y)`: uses native Type-6 `HIT_TEST` (no full tree walk) on iOS 27+,
-    /// or falls back to bounding-box hit lookup on the WDA tree.
+    /// or falls back to bounding-box hit lookup on a fresh WDA tree (populating the element/seen caches).
+    ///
+    /// Note: on native iOS 27+, `HIT_TEST` queries the system-wide element at `(x, y)` and returns its raw single-node
+    /// attributes without walking parent hosts, so cross-process elements hosted via `REMOTE_HOST` or rotated iPad
+    /// SpringBoard views may report host- or panel-relative frames, and UIKit rows may resolve to an inner label/view.
     pub(crate) async fn element_at(
         &self,
         g: &mut Inner,
@@ -120,9 +124,9 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let hit = match self.route(g) {
             Route::Native => self.native_element_at(g, x, y).await?.map(|e| hit_from_ax(&e)),
-            Route::Wda { client: w, .. } => {
-                let tree = w.tree().await?;
-                elements::elements_at(&tree, x, y).into_iter().next().map(hit_from_ui)
+            Route::Wda { .. } => {
+                let tree = self.tree(g, Duration::ZERO).await?;
+                wda_element_at(&tree, x, y).map(hit_from_ui)
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
@@ -809,13 +813,59 @@ pub(super) fn repeat_text(n: u32) -> String {
     )
 }
 
+/// Strips ASCII control characters other than `\n` and trims surrounding whitespace, matching `ictl_ax::node::text`.
+fn clean_ax_text(s: &str) -> String {
+    if s.bytes().all(|b| b >= 0x20 || b == b'\n') {
+        return s.trim().to_owned();
+    }
+    let filtered: String = s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect();
+    let trimmed = filtered.trim();
+    if trimmed.len() == filtered.len() { filtered } else { trimmed.to_owned() }
+}
+
+/// Normalizes a raw AX `(x, y, w, h)` frame to finite whole-point coordinates (matching `ictl_ax::node::node`),
+/// rejecting non-finite values that would serialize as JSON `null` over IPC.
+fn finite_whole_frame((x, y, w, h): (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()).then(|| {
+        let whole = |v: f64| v.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64 as f64;
+        (whole(x), whole(y), whole(w).max(0.0), whole(h).max(0.0))
+    })
+}
+
+/// WDA hit lookup at `(x, y)`: prefers [`elements::element_at`] (smallest non-occluded element `<= 35%` of screen
+/// area), falling back to the smallest non-covered visible element containing `(x, y)` when only a large view (such
+/// as a full-screen `TextView` or `Image`) sits under the point.
+pub(super) fn wda_element_at(tree: &Tree, x: f64, y: f64) -> Option<&elements::Element> {
+    elements::element_at(tree, x, y).or_else(|| {
+        tree.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let r = e.visible;
+                r.w > 0.0
+                    && r.h > 0.0
+                    && x >= r.x
+                    && x <= r.x + r.w
+                    && y >= r.y
+                    && y <= r.y + r.h
+                    && !matches!(tree.tap_point(e), TapPoint::Covered { .. })
+            })
+            .min_by(|(ia, a), (ib, b)| {
+                (a.visible.w * a.visible.h).total_cmp(&(b.visible.w * b.visible.h)).then_with(|| ib.cmp(ia))
+            })
+            .map(|(_, e)| e)
+    })
+}
+
 /// Converts a raw native [`ictl_ax::Element`] returned by Type-6 `HIT_TEST` into structured [`crate::protocol::HitElementData`].
 pub(super) fn hit_from_ax(e: &ictl_ax::Element) -> crate::protocol::HitElementData {
     let kind = ictl_ax::node::kind(e).to_owned();
-    let label = e.label.trim().to_owned();
-    let name = if e.identifier.is_empty() { label.clone() } else { e.identifier.trim().to_owned() };
-    let value = if e.value.is_empty() { e.placeholder.trim().to_owned() } else { e.value.trim().to_owned() };
-    let (x, y, width, height) = e.frame.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    let label = clean_ax_text(&e.label);
+    let raw_id = clean_ax_text(&e.identifier);
+    let name = if raw_id.is_empty() { label.clone() } else { raw_id };
+    let raw_value = clean_ax_text(&e.value);
+    let value = if raw_value.is_empty() { clean_ax_text(&e.placeholder) } else { raw_value };
+    let (x, y, width, height) = e.frame.and_then(finite_whole_frame).unwrap_or((0.0, 0.0, 0.0, 0.0));
     let shown_label = [&label, &name, &value].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
     crate::protocol::HitElementData {
         element: ElementData { kind, label: shown_label.chars().take(200).collect(), x, y, width, height },
@@ -841,7 +891,17 @@ pub(super) fn hit_from_ui(e: &elements::Element) -> crate::protocol::HitElementD
     }
 }
 
-/// Formats a human-readable one-line summary for [`Daemon::element_at`].
+fn clip_ellipsis(s: &str, max: usize, keep: usize) -> String {
+    if s.chars().count() <= max { s.to_owned() } else { format!("{}…", s.chars().take(keep).collect::<String>()) }
+}
+
+/// Whether `full` represents the same text as `shown` (which may have been capped at 200 chars in `ElementData.label`).
+fn same_as_shown(full: &str, shown: &str) -> bool {
+    full == shown || (shown.chars().count() == 200 && full.starts_with(shown))
+}
+
+/// Formats a human-readable one-line summary for [`Daemon::element_at`], matching `Element::describe`'s
+/// `@(cx,cy) wxh` center-point convention.
 pub(super) fn format_element_at(x: f64, y: f64, hit: Option<&crate::protocol::HitElementData>) -> String {
     let Some(h) = hit else {
         return ictl_l10n::trf!("({}, {}) 处没有找到元素", "No element found at ({}, {})", fmt_g(x), fmt_g(y));
@@ -849,15 +909,19 @@ pub(super) fn format_element_at(x: f64, y: f64, hit: Option<&crate::protocol::Hi
     let el = &h.element;
     let mut parts = vec![el.kind.clone()];
     if !el.label.is_empty() {
-        parts.push(format!("\"{}\"", el.label));
+        parts.push(format!("\"{}\"", clip_ellipsis(&el.label, 80, 60)));
     }
-    if !h.name.is_empty() && h.name != el.label {
-        parts.push(format!("id=\"{}\"", h.name));
+    if !h.name.is_empty() && !same_as_shown(&h.name, &el.label) {
+        parts.push(format!("id=\"{}\"", clip_ellipsis(&h.name, 48, 40)));
     }
-    if !h.value.is_empty() && h.value != el.label {
-        parts.push(format!("value=\"{}\"", h.value));
+    if !h.value.is_empty() && !same_as_shown(&h.value, &el.label) && h.value != h.name {
+        parts.push(format!("value=\"{}\"", clip_ellipsis(&h.value, 60, 60)));
     }
-    parts.push(format!("@({},{} {}x{})", fmt_g(el.x), fmt_g(el.y), fmt_g(el.width), fmt_g(el.height)));
+    let cx = (el.x + el.width / 2.0).round() as i64;
+    let cy = (el.y + el.height / 2.0).round() as i64;
+    let w = el.width.round() as i64;
+    let height = el.height.round() as i64;
+    parts.push(format!("@({cx},{cy}) {w}x{height}"));
     if let Some(pid) = h.pid {
         parts.push(format!("pid={pid}"));
     }
@@ -894,18 +958,82 @@ mod element_at_tests {
         assert_eq!(hit.enabled, Some(true));
 
         let line = format_element_at(100.0, 140.0, Some(&hit));
-        assert!(line.contains("Button"), "{line}");
-        assert!(line.contains("\"Wi-Fi\""), "{line}");
-        assert!(line.contains("id=\"WIFI_ROW\""), "{line}");
-        assert!(line.contains("value=\"Home\""), "{line}");
-        assert!(line.contains("pid=88"), "{line}");
+        assert_eq!(line, "Button \"Wi-Fi\" id=\"WIFI_ROW\" value=\"Home\" @(195,142) 358x44 pid=88");
 
         let empty = format_element_at(10.0, 20.0, None);
         assert!(empty.contains("10") && empty.contains("20"), "{empty}");
     }
 
+    #[test]
+    fn hit_from_ax_sanitizes_frames_control_chars_whitespace_and_long_text() {
+        // Non-finite frame falls back to finite 0s so IPC JSON never emits null for f64;
+        // control chars are stripped and whitespace-only identifier/value fall back to label/placeholder.
+        let dirty = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 12, id: 9, is_app: false }),
+            xc_type: 49, // TextField
+            label: " \x1b[31mSearch\r\0 ".into(),
+            identifier: "   \t ".into(),
+            value: " \r ".into(),
+            placeholder: "Type here\x07".into(),
+            frame: Some((f64::NAN, 10.0, 100.0, 40.0)),
+            traits: ictl_ax::tree::trait_bit::TEXT_FIELD,
+            enabled: true,
+            ..Default::default()
+        };
+        let hit = hit_from_ax(&dirty);
+        assert_eq!(hit.element.label, "[31mSearch");
+        assert_eq!(hit.name, "[31mSearch");
+        assert_eq!(hit.value, "Type here");
+        assert_eq!((hit.element.x, hit.element.y, hit.element.width, hit.element.height), (0.0, 0.0, 0.0, 0.0));
+        // Must survive full JSON round-trip via Data::Element without non-finite errors.
+        let wire = serde_json::to_string(&crate::protocol::Data::Element { element: Some(Box::new(hit)) }).unwrap();
+        assert!(serde_json::from_str::<crate::protocol::Data>(&wire).is_ok());
+
+        // Subpixel frames round to whole points, and a >200-char label echoed into name/value is not duplicated 3x.
+        let long = "a".repeat(220);
+        let long_el = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 45, id: 1, is_app: false }),
+            xc_type: 48, // StaticText
+            label: long.clone(),
+            value: long,
+            frame: Some((41.666666666666664, 614.3333333333334, 345.6666666666667, 107.33333333333333)),
+            enabled: true,
+            ..Default::default()
+        };
+        let long_hit = hit_from_ax(&long_el);
+        assert_eq!(
+            (long_hit.element.x, long_hit.element.y, long_hit.element.width, long_hit.element.height),
+            (42.0, 614.0, 346.0, 107.0)
+        );
+        let line = format_element_at(215.0, 668.0, Some(&long_hit));
+        assert!(!line.contains(" id=\""), "duplicate long id must be suppressed: {line}");
+        assert!(!line.contains(" value=\""), "duplicate long value must be suppressed: {line}");
+        assert!(line.contains("@(215,668) 346x107 pid=45"), "{line}");
+    }
+
+    #[test]
+    fn wda_element_at_falls_back_to_large_visible_element_when_no_smaller_child_matches() {
+        let screen = ictl_device::ScreenSize { width: 400.0, height: 800.0 };
+        let tree = elements::parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                <XCUIElementTypeTextView type="XCUIElementTypeTextView" label="Editor" value="Notes body" x="0" y="100" width="400" height="600"/>
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="Done" x="320" y="60" width="60" height="30"/>
+            </XCUIElementTypeApplication>"#,
+            screen,
+        );
+        assert_eq!(wda_element_at(&tree, 350.0, 75.0).map(|e| e.label.as_str()), Some("Done"));
+        // TextView covers 75% of screen area (> elements_at's 35% cap), so wda_element_at falls back to it.
+        assert!(elements::element_at(&tree, 200.0, 400.0).is_none());
+        assert_eq!(wda_element_at(&tree, 200.0, 400.0).map(|e| e.label.as_str()), Some("Editor"));
+        assert!(wda_element_at(&tree, 50.0, 20.0).is_none());
+    }
+
     #[tokio::test]
-    async fn element_at_rpc_rejects_non_finite_coordinates_before_locking() {
+    async fn element_at_rpc_rejects_non_finite_coordinates_and_does_not_clear_takeover_recheck() {
+        assert!(
+            !ictl_tasks::observes(&crate::protocol::Request::ElementAt { x: 10.0, y: 20.0 }),
+            "single-point ElementAt must not clear TaskState::recheck after a human takeover"
+        );
         let d = crate::core::tests::test_daemon("element-at-nan");
         for (x, y) in [(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
             let resp = d
@@ -913,6 +1041,15 @@ mod element_at_tests {
                 .await;
             assert!(matches!(resp, Response::Error { .. }), "non-finite ({x}, {y}) must be rejected: {resp:?}");
         }
+        // Unavailable device route returns a clean error rather than panicking or fabricating an empty hit.
+        let unavailable = d
+            .handle(
+                crate::protocol::Request::ElementAt { x: 100.0, y: 200.0 },
+                Instant::now(),
+                crate::core::CallCtx::default(),
+            )
+            .await;
+        assert!(matches!(unavailable, Response::Error { .. }), "unavailable route must error: {unavailable:?}");
     }
 }
 

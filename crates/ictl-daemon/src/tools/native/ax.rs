@@ -267,16 +267,13 @@ impl AxCall for AxElementAtCall {
     fn run<'t>(
         &mut self,
         t: &'t mut Tunnel,
-        _connect_wait: Option<Duration>,
+        connect_wait: Option<Duration>,
     ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
         let (x, y, wait) = (self.x, self.y, self.wait);
         async move {
-            let Some(obj) = t.ax_element_at(x, y, wait).await? else {
-                return Ok(None);
-            };
-            match t.ax_element(obj, wait).await? {
-                Some(e) => Ok(Some(e)),
-                None => Ok(Some(ictl_ax::Element { object: Some(obj), ..Default::default() })),
+            match connect_wait {
+                Some(cw) => t.ax_hit_element_with_connect(x, y, wait, cw).await,
+                None => t.ax_hit_element(x, y, wait).await,
             }
         }
     }
